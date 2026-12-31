@@ -1,0 +1,246 @@
+/// Small text helpers. Agent text ends up in a terminal, so it always goes through `clean` first.
+namespace hive
+
+pub fn ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000).to_u64() }
+
+/// No escape codes and no control characters, except newline and tab.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 27 {
+            i += 1
+            if i >= n { break }
+            let k = s.byte(i)
+            if k == 91 { // CSI: parameters, then one letter
+                i += 1
+                while i < n && (s.byte(i) < 64 || s.byte(i) > 126) && s.byte(i) >= 32 { i += 1 }
+                if i < n && s.byte(i) >= 64 && s.byte(i) <= 126 { i += 1 }
+            } else if k == 93 { // OSC: up to BEL or ESC \
+                let j = i + 1
+                while j < n && s.byte(j) != 7 && s.byte(j) != 27 { j += 1 }
+                if j < n { i = if s.byte(j) == 27 && j + 1 < n && s.byte(j + 1) == 92 { j + 2 } else { j + 1 } } else { i += 1 }
+            }
+            continue
+        }
+        if b < 32 && b != 10 && b != 9 || b == 127 { i += 1; continue }
+        if b == 0xC2 && i + 1 < n && s.byte(i + 1) < 0xA0 { i += 2; continue } // C1 controls
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The first `n` bytes at most, never cutting a character in two.
+pub fn head(s: str, n: u64) -> str {
+    if s.len() <= n { s.clone() } else { s[0..s.floor_char_boundary(n)].clone() }
+}
+
+pub fn tail(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at = s.len() - n
+    while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+    s[at..s.len()].clone()
+}
+
+/// One clean line, `n` bytes at most.
+pub fn line(s: str, n: u64 = 200) -> str {
+    let t = std.text.join(clean(s).split_whitespace(), " ")
+    if t.len() > n { "${head(t, n)}…" } else { t }
+}
+
+pub fn clip(s: str, n: u64) -> str {
+    let t = clean(s).trim()
+    if t.len() > n { "${head(t, n)}\n…" } else { t }
+}
+
+pub fn slug(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(std.text.ascii_lower_str(clean(s))) {
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 40 { break }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "project" } else { out }
+}
+
+/// A folder name from what the user typed.
+pub fn guess_name(text: str) -> str {
+    let first = text.split(",")[0].trim()
+    if text.contains(",") && first.split_whitespace().len() <= 4 { return slug(first) }
+    let keep: Vec<str> = []
+    for w in std.text.ascii_lower_str(clean(text)).split_whitespace() {
+        if match w { "make" | "build" | "create" | "write" | "me" | "a" | "an" | "the" | "please" | "app" | "that" | "i" | "want" | "to" | "for" | "you" | "can" | "with" | "my" => false, _ => true } { keep.push(w.clone()) }
+        if keep.len() == 3 { break }
+    }
+    slug(std.text.join(keep, " "))
+}
+
+pub fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+pub fn span(t: u64) -> str {
+    let s = (t + 500) / 1000
+    if s < 60 { "${s}s" } else { "${s / 60}m ${pad2(s % 60)}s" }
+}
+pub fn ago(t: u64) -> str {
+    let m = std.num.max((t + 30000) / 60000, 1)
+    if m < 60 { "${m}m" } else if m < 2880 { "${m / 60}h ${m % 60}m" } else { "${(m + 720) / 1440} days" }
+}
+pub fn kilo(n: u64) -> str {
+    if n < 1000 { "$n" } else if n < 99500 { "${n / 1000}.${n % 1000 / 100}k" } else { "${(n + 500) / 1000}k" }
+}
+/// Two digits that matter, the rest zeros: 13,962 is 14,000.
+pub fn about(n: f64) -> u64 {
+    let v = std.num.max(n, 0.0).to_u64()
+    if v < 100 { return (v + 5) / 10 * 10 }
+    let p: u64 = 1
+    while v / p >= 100 { p *= 10 }
+    (v + p / 2) / p * p
+}
+pub fn big(n: f64) -> str {
+    let s = "${about(n)}"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+pub fn s_of(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+pub fn wrap(s: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in s.split("\n") {
+        let l = ""
+        for word in para.split(" ") {
+            if !l.is_empty() && l.str_width() + 1 + word.str_width() > w {
+                out.push(l.clone())
+                l = word.clone()
+            } else if l.is_empty() { l = word.clone() } else { l.push(" "); l.push(word) }
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// Blood's own `std.path.join` always thinks in Linux paths.
+pub fn join(a: str, b: str) -> str { std.path.join_in(std.path.host_flavor(), a, b) }
+/// The last part of a path.
+pub fn base_name(p: str) -> str {
+    let t = p.replace("\\", "/")
+    while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    match try t.rfind("/") { .Ok(i) => t[i + 1..t.len()].clone(), .Err(_e) => t }
+}
+
+/// Does `s` hold any of these?
+pub fn has_any(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+/// Does this message say that a usage limit was hit?
+pub fn says_limit(m: str) -> bool {
+    let t = std.text.ascii_lower_str(m)
+    if has_any(t, ["quota", "too many requests", "out of credits", "out of usage", "limit reached", "limit exceeded", "hit your", "insufficient credit", "insufficient balance", "insufficient_quota"]) { return true }
+    if t.contains("429") { return true }
+    t.contains("limit") && has_any(t, ["usage", "session", "weekly", "hourly", "rate", "spend"])
+}
+pub fn says_auth(m: str) -> bool {
+    has_any(std.text.ascii_lower_str(m), ["not logged in", "login", "log in", "unauthorized", "unauthorised", "401", "authenticat", "api key", "credentials"])
+}
+
+// ── JSON, read leniently: models get shapes wrong ──
+pub fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s.clone() } }
+    ""
+}
+pub fn jnum(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) { if x.as_f64() is .Some(n) { return n } }
+    0.0
+}
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    false
+}
+/// The items of a list, or nothing when it isn't one.
+pub fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(x) {
+        if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(e) { out.push(e.to_owned()) } } }
+    }
+    out
+}
+pub fn jsub(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+pub fn jstrs(v: std.json.Value, key: str, most: u64, len: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in jlist(v, key) {
+        if x.as_str() is .Some(s) { let t = line(s, len); if !t.is_empty() && out.len() < most { out.push(t) } }
+    }
+    out
+}
+/// The keys of an object, in order.
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+pub fn parse_json(s: str) -> Option<std.json.Value> { try std.json.Value.parse(s) }
+
+/// The first {...} in a text that parses. Models like to wrap JSON in words or a code fence.
+pub fn find_json(s: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 123 { i += 1; continue }
+        let depth: u64 = 0
+        let quoted = false
+        let j = i
+        while j < s.len() {
+            let c = s.byte(j)
+            if quoted { if c == 92 { j += 1 } else if c == 34 { quoted = false } }
+            else if c == 34 { quoted = true }
+            else if c == 123 { depth += 1 }
+            else if c == 125 {
+                depth -= 1
+                if depth == 0 {
+                    if parse_json(s[i..j + 1].clone()) is .Some(v) { return .Some(v.clone()) }
+                    break
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+test "agent text can't control the terminal" {
+    assert clean("a\u{1b}[31mb\u{1b}]0;t\u{7}c\u{0}\u{9b}\u{1b}[2J") == "abc"
+    assert line("  a\n\tb   c ") == "a b c"
+    assert !clean("\u{1b}\u{1b}[[31m31m").contains("\u{1b}")
+}
+test "names, times and numbers" {
+    assert guess_name("pomodoro timer, a focus timer") == "pomodoro-timer"
+    assert guess_name("make me a snake game please") == "snake-game"
+    assert guess_name("???") == "project"
+    assert slug("../../Evil") == "evil"
+    assert span(61000) == "1m 01s"
+    assert kilo(14000) == "14.0k"
+    assert big(13962.0) == "14,000"
+    assert base_name("C:\\a\\b.js") == "b.js"
+}
+test "finds JSON inside whatever a model writes" {
+    let v = find_json("x {bad} ```json\n{\"a\":\"}{\",\"b\":[1]}``` y") ?? std.json.Value.Null
+    assert jstr(v, "a") == "}{"
+    assert jlist(v, "b").len() == 1
+    for t in ["none", "{", "{\"a\":", "{{{{"] { assert find_json(t).is_none() }
+}
+test "tells a limit from a sign-in problem" {
+    assert says_limit("You've hit your usage limit. Try again later.")
+    assert says_limit("HTTP 429")
+    assert !says_limit("syntax error")
+    assert says_auth("Error: not logged in. Please run /login")
+}

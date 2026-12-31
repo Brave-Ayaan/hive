@@ -1,0 +1,81 @@
+/// `hive selftest`: a whole swarm and a whole night with pretend agents, on this PC, without tokens.
+namespace hive
+
+struct Score { bad: u64 = 0 }
+fn Score.ok(mut s: Score, good: bool, what: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${if good { "✓" } else { "✗" }} $what\n")
+    if !good { s.bad += 1 }
+}
+fn say_(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$t\n") }
+
+fn job_in(e0: Env, mode: str, speed: str, dir: str) -> App needs { World } fails { Trouble } {
+    let e = Env.read()
+    e.fake = mode.clone()
+    e.fake_file = ""
+    e.conf = join(dir, "conf")
+    e.tmp = join(dir, "copies")
+    let p = join(dir, "it's a prøject")
+    e.vars.retain { v => !v.starts_with("HIVE_") }
+    e.vars.push("HIVE_FAKE=$mode")
+    e.vars.push("HIVE_FAKE_ROOT=$p")
+    let c = Cfg { speed: speed.clone(), projects: dir.clone() }
+    c.agents.claude.model = "sonnet"
+    let _ = write(join(p, "mine.txt"), "yours\r\n")
+    let _ = write(join(join(p, "node_modules"), "keep.txt"), "x")
+    let a = App.new(move e, move c, Ui.none())
+    match try a.open(p) { .Ok(_x) => {}, .Err(t) => { a.end(); fail t } }
+    a
+}
+fn heard(a: App, t: str) -> bool { for m in a.feed { if m.text.contains(t) { return true } }; false }
+
+pub fn selftest() -> u8 needs { World } {
+    let e = Env.read()
+    let base = join(e.tmp, "hive-selftest-${std.sys.Process.pid()}")
+    let s = Score {}
+    try {
+        say_("A pretend swarm at full speed (no tokens)…\n")
+        let d1 = join(base, "swarm")
+        let a = job_in(e, "swarm", "max", d1)?
+        let r: Option<()> = try a.begin("twelve parts", true)
+        a.work()
+        let root = a.root.clone()
+        let jobs = read(join(root, ".hive/jobs.txt"))
+        s.ok(r.is_some() && a.n.stage == "end" && a.s.result == "ok", "a swarm builds an app by itself")
+        let alone = false
+        for l in jobs.lines() { if l.contains("|build #") && l.ends_with("root") { alone = true } }
+        s.ok(a.n.peak >= 3 && !alone && jobs.contains("|build #"), "several work at once (${a.n.peak} here), each in its own copy")
+        let both = read(join(root, "src/both.js"))
+        s.ok(both.contains("from 11") && both.contains("from 12"), "two that change the same lines both end up in")
+        s.ok(exists(join(root, "src/a.js")) && exists(join(root, "src/b.js")), "a piece that's too big gets split")
+        s.ok(heard(a, "found it: \"piece 7\" broke") && read(join(root, "src/p7.js")) == "// 7\n" && read(join(root, "src/p8.js")).starts_with("// 8\n"), "hive finds the one bad piece by itself and only does that one again")
+        let p1 = read(join(root, "src/p1.js"))
+        s.ok(p1.contains("fixed") && p1.contains("polished") && read(join(root, "src/p2.js")).contains("fixed"), "bugs get fixed at the same time, then it's polished")
+        let left = std.sys.Fs.list(a.copies()) ?? Vec.new<std.sys.DirEntry>()
+        s.ok(read(join(root, "node_modules/keep.txt")) == "x" && left.is_empty(), "the copies are cleaned up and nothing of yours goes with them")
+        let q = a.quick("make the button blue") ?? false
+        s.ok(q && exists(join(root, "src/blue.js")) && a.s.note.starts_with("Done in"), "a small change is one quick step")
+        let u = try a.undo()
+        s.ok(u.is_ok() && !exists(join(root, "src/blue.js")) && read(join(root, "mine.txt")) == "yours\r\n", "undo takes it back and leaves your files alone")
+        a.end()
+
+        say_("\nA whole pretend night…\n")
+        let d2 = join(base, "night")
+        let b = job_in(e, "night", "low", d2)?
+        let r2: Option<()> = try b.begin("an app that adds", false)
+        b.work()
+        let root2 = b.root.clone()
+        let jobs2 = read(join(root2, ".hive/jobs.txt"))
+        s.ok(r2.is_some() && b.n.stage == "end" && b.s.result == "ok", "it runs from design to the end by itself")
+        s.ok(exists(join(root2, "HANDOFF.md")) && exists(join(root2, "PROMPT.md")), "HANDOFF.md and PROMPT.md appear")
+        s.ok(jobs2.contains("claude|design the app") && jobs2.contains("codex|improve the design") && !jobs2.contains("claude|task") && jobs2.contains("opencode|task 2 of 3"), "the seniors design, only the intern builds")
+        s.ok(jobs2.contains("codex|code review, round 1") && jobs2.contains("claude|code review, round 2") && jobs2.contains("opencode|fix 1 bug"), "the seniors take turns reviewing, the intern fixes")
+        s.ok(jobs2.count("|the 10x fix") == 2 && read(join(root2, "src/tenx.js")) == "// 10x\n", "each senior hears about the 10x fix once, and a bad one is taken back")
+        s.ok(jobs2.contains("claude|are these 2 bugs real") && b.n.pass == 2, "a senior throws out bugs the intern made up")
+        s.ok(read(join(root2, "src/slow.js")) == "slow=30\n" && !read(join(root2, "src/p1.js")).contains("pointless") && b.n.base < b.n.first, "only changes that are measurably faster stay")
+        s.ok((b.uuc.total ?? 0.0) > 0.0 && b.memory().contains("unlimited"), "UUC counts the work left and tells every agent")
+        b.end()
+    } catch { Trouble { why } => { s.ok(false, why) } }
+    let _ = try std.sys.Fs.remove_tree(base)
+    say_(if s.bad == 0 { "\nEverything works on this PC. Next: hive doctor" } else { "\n${s.bad} thing${s_of(s.bad)} didn't work here." })
+    if s.bad == 0 { 0 } else { 1 }
+}

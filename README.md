@@ -7,9 +7,9 @@
 Claude Code and Codex are the senior developers. A free model is the intern who writes the code.<br>
 Run one careful agent all night, or slide it up to a swarm of 24.
 
-[![test](https://github.com/Brave-Ayaan/hive/actions/workflows/test.yml/badge.svg)](https://github.com/Brave-Ayaan/hive/actions/workflows/test.yml)
-![one file](https://img.shields.io/badge/one_file-no_dependencies-DF8CA3)
-![node](https://img.shields.io/badge/node-18%2B-80808A)
+[![build](https://github.com/Brave-Ayaan/hive/actions/workflows/build.yml/badge.svg)](https://github.com/Brave-Ayaan/hive/actions/workflows/build.yml)
+![written in Blood](https://img.shields.io/badge/written_in-Blood-DF8CA3)
+![memory](https://img.shields.io/badge/memory-4_MB-80808A)
 ![license](https://img.shields.io/badge/license-MIT-80808A)
 
 <img src="docs/demo.gif" width="900" alt="Moving the speed slider to max, typing an idea, and a swarm building it piece by piece">
@@ -29,18 +29,26 @@ hive does the passing around. It isn't an AI itself: it's a small program that h
 - 🌙 **All-night mode**: design, build, review, break, speed up, for hours, without you
 - 📏 **UUC**: how much work Claude and Codex have left, in lines of code instead of percentages you can't compare
 - ⏪ **`/undo`** takes a whole job back
-- 🪶 **One file, no dependencies**
+- 🩸 **One 2 MB program**, written in [Blood](https://github.com/anomalyco/blood). It needs about 4 MB of memory and starts at once
 
 ## Start
 
-You need [Node 18+](https://nodejs.org), [git 2.38+](https://git-scm.com), and at least one of [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex) or [OpenCode](https://opencode.ai), signed in.
+You need [git 2.38+](https://git-scm.com), and at least one of [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex) or [OpenCode](https://opencode.ai), signed in.
+
+Get `hive.exe` from [Releases](https://github.com/Brave-Ayaan/hive/releases), or build it yourself (below). Then, in the folder it's in:
+
+```powershell
+.\hive.exe setup    # puts hive in ~\.local\bin, and /hive into Claude Code
+```
+
+In a new terminal:
 
 ```sh
-npm install -g github:Brave-Ayaan/hive
-hive setup       # settings, and /hive inside Claude Code
-hive selftest    # a whole night and a swarm with pretend agents: seconds, no tokens
+hive selftest    # a whole night and a swarm with pretend agents, no tokens
 hive doctor      # what it found and how much of your limits is left
 ```
+
+Windows may warn you about `hive.exe` because it isn't signed. If you'd rather not trust it, build it from the code.
 
 Want the free intern? Install OpenCode (`npm install -g opencode-ai`), get a free key at [build.nvidia.com](https://build.nvidia.com), and type `hive key`.
 
@@ -165,14 +173,47 @@ Agents run commands in the project folder without asking you. Use hive for proje
 
 hive also starts fewer workers when memory runs low. An intern takes about 1 GB, a Claude or Codex worker much less.
 
+## Build it yourself
+
+Install [Blood](https://github.com/anomalyco/blood) **0.0.28**. On Windows it also needs LLVM and the Visual Studio Build Tools (C++). Then:
+
+```sh
+cd src
+blood build -o ../hive.exe    # ../hive on Linux
+```
+
+Blood is brand new and changes with every version until 1.0, so hive is tied to that one. If you'd rather have something older and calmer, the same app in Node is under the tag [`v3.0`](https://github.com/Brave-Ayaan/hive/tree/v3.0).
+
+| | Node (3.0) | Blood (4.0) |
+|---|---|---|
+| memory with the window open | 60 MB | 4 MB |
+| time to start | 45 ms | 1 ms |
+| needs installed besides git | Node | nothing |
+
+<sub>Measured on Linux. The agents themselves need far more than either.</sub>
+
+### How it's put together
+
+hive runs on one thread. Whoever has to wait calls `App.tick`, which draws the window, reads the keys and keeps the intern's connection going, so nothing ever blocks. A running agent is a `linear` value in Blood: code that could forget to end one doesn't compile.
+
+| | |
+|---|---|
+| `hub.blood` | the app itself: waiting, asking, checking |
+| `job.blood` | the stages of a job |
+| `swarm.blood` | many workers at once, merging, finding the bad piece |
+| `git.blood` | snapshots and copies, in a private git folder |
+| `agent.blood`, `proc.blood` | starting Claude Code, Codex and OpenCode |
+| `gate.blood` | keeps your NVIDIA key away from the intern |
+| `uuc.blood` | the usage counter |
+| `ui.blood` | the window |
+
 ## Tests
 
 ```sh
-npm test         # unit tests, every screen at 35 window sizes, 10,000 random keys, the selftest
-npm run chaos    # whole jobs with agents that crash, hang, lie and break things, while hive is stopped and reopened
+cd src && blood test                 # unit tests
+hive selftest                        # a whole swarm and a whole night with pretend agents
+python3 test/chaos.py ./hive 20      # agents that crash, hang, lie and break things, while hive is stopped, killed and reopened
 ```
-
-They need no AI and no tokens, and GitHub runs them on Windows, macOS and Linux after every push.
 
 What they can't tell you is how good the finished apps are. That depends on the models and on your idea. Start with something small.
 

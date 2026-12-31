@@ -1,0 +1,55 @@
+namespace hive
+
+test "snapshots, copies and merging" {
+    provide { std.sys.Host } {
+        let e = Env.read()
+        let t = "/tmp/hive gït's ${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(t)
+        let d = join(t, "a project")
+        let at = join(t, "copies")
+        std.sys.Fs.make_dir_all(join(d, "node_modules/lib"))?
+        let lines = "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9"
+        assert write(join(d, "a.txt"), lines)
+        assert write(join(d, "node_modules/lib/x.js"), "lib")
+        assert write(join(d, "HANDOFF.md"), "notes")
+        let s = Snaps.new(e, d) catch { Trouble { why } => { assert why == ""; return } }
+        let first = s.take("first")?
+        let one = s.lend(at, 1)?
+        let two = s.lend(at, 2)?
+        let three = s.lend(at, 3)?
+        assert read(join(one.dir, "a.txt")) == lines
+        assert exists(join(one.dir, "node_modules/lib/x.js"))
+        assert !exists(join(one.dir, ".git"))
+        assert write(join(one.dir, "a.txt"), lines.replace("1", "ONE"))
+        assert write(join(one.dir, "HANDOFF.md"), "mine now")
+        assert write(join(two.dir, "a.txt"), lines.replace("8", "TWO"))
+        assert write(join(two.dir, "ñew file.txt"), "n")
+        assert write(join(three.dir, "a.txt"), lines.replace("1", "THREE"))
+        let c1 = s.collect(mut one, "one")? ?? ""
+        let a = s.join(c1, "one")? ?? ""
+        assert !a.is_empty()
+        let c2 = s.collect(mut two, "two")? ?? ""
+        assert s.join(c2, "two")?.is_some()
+        let c3 = s.collect(mut three, "three")? ?? ""
+        assert s.join(c3, "three")?.is_none() // the same line twice is a clash
+        assert read(join(d, "a.txt")) == lines.replace("1", "ONE").replace("8", "TWO")
+        assert read(join(d, "HANDOFF.md")) == "notes"
+        assert read(join(d, "ñew file.txt")) == "n"
+        assert s.changed(first).len() == 2
+        let same = s.lend(at, 4)?
+        assert s.collect(mut same, "x")?.is_none()
+        assert s.without(a) // one piece comes out, the others stay
+        assert read(join(d, "a.txt")) == lines.replace("8", "TWO")
+        s.drop(mut one)
+        s.drop(mut two)
+        s.drop(mut three)
+        s.drop(mut same)
+        assert read(join(d, "node_modules/lib/x.js")) == "lib"
+        assert !exists(one.dir) && !exists(same.dir)
+        let _ = s.take("x")?
+        s.back(first)?
+        assert read(join(d, "a.txt")) == lines
+        assert !exists(join(d, "ñew file.txt"))
+        std.sys.Fs.remove_tree(t)?
+    }
+}

@@ -1,0 +1,279 @@
+/// Opening and closing projects, small quick changes, undo, and the NVIDIA key.
+namespace hive
+
+fn lower_path(p: str) -> str { let t = std.text.ascii_lower_str(p.replace("\\", "/")); while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }; t }
+/// Agents may change anything in the project folder, so it can't be your home folder, a drive or a system folder.
+pub fn not_a_project(home: str, dir: str) -> bool {
+    let d = lower_path(dir)
+    let h = lower_path(home)
+    if d.is_empty() || d == "/" || d.ends_with(":") || d == h || h.starts_with("$d/") { return true }
+    for n in ["documents", "desktop", "downloads", "pictures", "music", "videos", "appdata", ".config"] { if d == "$h/$n" { return true } }
+    for n in ["c:/windows", "c:/program files", "c:/program files (x86)", "c:/programdata", "/usr", "/etc", "/bin", "/var", "/system", "/library"] { if d == n || d.starts_with("$n/") { return !d.starts_with("/var/folders") } }
+    false
+}
+pub struct Recent { path: str, how: str, ago: u64 }
+pub fn recents(e: Env) -> Vec<Recent> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Recent> = []
+    let v = parse_json("{\"r\":${read(join(e.conf, "recent.json"))}}") ?? std.json.Value.Null
+    for p in jstrs(v, "r", 12, 1000) {
+        let f = join(join(p, ".hive"), "state.json")
+        if !exists(f) || out.len() >= 5 { continue }
+        let s = std.json.decode<State>(read(f)) catch { std.json.Bad { .. } => continue }
+        let t = if (try std.sys.Fs.stat(f)) is .Ok(x) { (x.modified.ns / 1000000).to_u64() } else { 0 }
+        let now = ms()
+        out.push(Recent { path: p.clone(), how: if s.mode != "idle" { "can go on" } else if s.result == "trouble" { "needs a look" } else if s.ended { "finished" } else { "nothing yet" }, ago: if now > t { now - t } else { 0 } })
+    }
+    out
+}
+fn remember(e: Env, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let f = join(e.conf, "recent.json")
+    let v = parse_json("{\"r\":${read(f)}}") ?? std.json.Value.Null
+    let all: Vec<str> = [root.clone()]
+    for p in jstrs(v, "r", 11, 1000) { if p != root { all.push(p.clone()) } }
+    let _ = write(f, std.json.encode(all))
+}
+pub fn new_project(c: Cfg, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let base = join(c.projects, slug(name))
+    let dir = base.clone()
+    let n: u64 = 2
+    while !(std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>()).is_empty() { dir = "$base-$n"; n += 1 }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail Trouble { why: "can't make $dir" } }
+    dir
+}
+
+pub fn App.new(move e: Env, move c: Cfg, move ui: Ui) -> App needs { World } {
+    let a = App {
+        ui, snaps: [], panes: [[], [], []], feed: [], bench: [Bench {}, Bench {}, Bench {}], uses: [Use {}, Use {}, Use {}]
+        uuc: Uuc {}, models: [], gate: Gate.closed(), key: "", queue: [], sw: Swarm {}, env: e, cfg: c
+    }
+    for w in 0..3u64 { a.has[w] = program(a.env, a.cfg, w).is_some() }
+    a.key = load_key(a.env)
+    a
+}
+/// Is another hive open here? Its lock file has its number in it and is touched every second.
+pub fn taken(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let f = join(join(root, ".hive"), "hub.lock")
+    let .Ok(s) = try std.sys.Fs.stat(f) else { return false }
+    if ms().to_i64() - s.modified.ns / 1000000 >= 8000 { return false }
+    let pid: Option<u64> = try std.num.parse_u64(read(f).trim())
+    if pid is .Some(p) { p != std.sys.Process.pid().to_u64() && (try std.sys.Process.kill(p, 0)).is_ok() } else { true }
+}
+/// hive was killed while agents were working: end the ones that are still at it. Windows does this by itself.
+/// Numbers get reused, so it only touches a program that was started the way hive starts them.
+fn App.orphans(mut a: App) needs { World } {
+    let f = join(a.dir, "agents.txt")
+    let all: Vec<str> = []
+    for l in read(f).lines() { let n: Option<u64> = try std.num.parse_u64(l.trim()); if n is .Some(p) { if p > 1 { all.push("$p") } } }
+    if !a.env.win && !all.is_empty() {
+        let t = run(command(a.env, Prog { file: "ps" }, ["-ww", "-o", "pid=,command=", "-p", std.text.join(all, ",")], a.env.tmp)).out
+        for l in t.lines() {
+            if !has_any(l, ["--output-format stream-json --verbose --json-schema", "--json --skip-git-repo-check --ephemeral", "Your final message must be only the JSON object"]) { continue }
+            let w = l.split_whitespace()
+            let _ = run(command(a.env, Prog { file: "/bin/kill" }, ["-9", "--", "-${w[0]}", "${w[0]}"], a.env.tmp))
+        }
+    }
+    remove(f)
+}
+pub fn App.open(mut a: App, root: str) needs { World } fails { Trouble } {
+    if not_a_project(a.env.home, root) { fail Trouble { why: "$root isn't a project folder. Agents may change anything in it, so hive wants a folder of its own." } }
+    if taken(root) { fail Trouble { why: "hive is already open in $root" } }
+    let snaps = Snaps.new(a.env, root)?
+    let dir = join(root, ".hive")
+    for d in ["logs", "inbox", "tmp"] { std.sys.Fs.make_dir_all(join(dir, d)) catch { std.sys.IoError { .. } => fail Trouble { why: "can't write in $root" } } }
+    let own = join(dir, ".gitignore")
+    if !exists(own) { let _ = write(own, "*\n") } // git ignores the whole folder
+    for f in std.sys.Fs.list(join(dir, "tmp")) ?? Vec.new<std.sys.DirEntry>() { remove(join(join(dir, "tmp"), f.name)) }
+    a.root = root.clone()
+    a.dir = dir
+    a.snaps = [move snaps]
+    a.s = std.json.decode<State>(read(join(a.dir, "state.json"))) catch { std.json.Bad { .. } => State {} }
+    a.n = std.json.decode<Night>(read(join(a.dir, "job.json"))) catch { std.json.Bad { .. } => Night {} }
+    a.orphans()
+    a.feed = []
+    let bus = read(join(a.dir, "bus.jsonl")).lines()
+    for i in (if bus.len() > 60 { bus.len() - 60 } else { 0 })..bus.len() { if parse_json(bus[i]) is .Some(v) { if !jstr(v, "from").is_empty() { continue }; a.feed.push(Msg { from: jnum(v, "from").to_u64(), to: jnum(v, "to").to_u64(), text: line(jstr(v, "text"), 400) }) } }
+    if !a.s.restore.is_empty() { a.snap().back(a.s.restore)?; a.s.restore = "" } // closed while looking for a bad piece
+    if a.s.quick {
+        let _ = a.snap().take("half a quick change")?
+        a.snap().back(a.s.snap)?
+        a.s.quick = false
+        a.s.mode = "idle"
+        a.s.ended = false
+        a.s.note = "The last quick change was interrupted, so nothing has changed."
+    } else if a.s.mode == "running" { a.s.mode = "paused"; a.s.note = "This job was interrupted." }
+    if a.s.mode != "idle" && !a.busy() { a.s.mode = "idle"; a.s.note = "The job here is from an older hive and can't go on. Your files are as it left them." }
+    remember(a.env, root)
+    a.beat = 0
+    a.tick(0)
+    a.save()
+}
+/// Leaves the project as it is. A running job goes on the next time.
+pub fn App.leave(mut a: App) needs { World } {
+    if a.root.is_empty() { return }
+    a.save()
+    remove(join(a.dir, "hub.lock"))
+    remove(join(a.dir, "agents.txt")) // everybody has stopped
+    let _ = try std.sys.Fs.remove_tree(a.copies())
+    a.root = ""
+    a.dir = ""
+    a.s = State {}
+    a.n = Night {}
+    a.snaps = []
+    a.panes = [[], [], []]
+    a.feed = []
+}
+pub fn App.end(move a: App) needs { World } {
+    a.leave()
+    let App { gate, ui, .. } = move a
+    gate.end()
+    ui.close()
+}
+
+/// A small change to an app that's already there: one quick worker, no meetings. False when it needs a real job.
+pub fn App.quick(mut a: App, text: str) -> bool needs { World } fails { Trouble } {
+    if !a.lv().snap || a.code().is_empty() { return false }
+    a.stop = false
+    a.s.mode = "running"
+    a.s.goal = line(text, 600)
+    a.s.note = ""
+    a.s.ended = false
+    a.s.undone_from = ""
+    a.s.snap = a.snap().take("before: ${line(text, 60)}")?
+    a.s.snap_goal = a.s.goal.clone()
+    a.s.quick = true
+    let goal = a.s.goal.clone()
+    a.say(YOU, goal, HUB)
+    a.save()
+    a.since = ms()
+    let t0 = a.since
+    let end = ""
+    let ok = false
+    let big_ = false
+    let why = ""
+    for who in [CLAUDE, CODEX, INTERN] {
+        if a.stop || a.quit { break }
+        if !a.usable(who) { continue }
+        if !a.room(who) { continue }
+        let r = a.fire(who, "one quick change", "${clip(text, 8000)}\n\nFind the place yourself and do it now, in as few steps as you can. If it's really a big job (many files, a new feature with parts), change nothing and answer \"too_big\".")
+        if a.stop || a.quit { break }
+        let .Some(d) = r.data else {
+            why = r.error.clone()
+            let _ = a.sit(who, r)
+            let _ = a.snap().take("unfinished")?
+            a.snap().back(a.s.snap)?
+            continue
+        }
+        if jstr(d, "status") == "too_big" { a.snap().back(a.s.snap)?; big_ = true; a.say(who, "that's more than a quick change, getting the others", HUB); break }
+        let _ = a.snap().take("written")?
+        note(a.env, who, 0.0, a.snap().lines(a.s.snap), false)
+        let took = ms() - t0
+        let sum = line(jstr(d, "summary"), 200)
+        let good = true
+        if a.n.green && !a.n.check.is_empty() {
+            let c = try a.test()
+            if c is .Ok(t) {
+                good = t.ok
+                if !good {
+                    let _ = a.fire(who, "fix the failing check", "You just did: ${line(text, 600)}\n\"${a.n.check}\" now fails. Fix it. End of its output:\n\n${t.out}")
+                    if !a.stop && !a.quit { if (try a.test()) is .Ok(u) { good = u.ok } }
+                }
+            }
+            if a.stop || a.quit { break }
+        }
+        if good { ok = true; end = "Done in ${span(took)}: $sum" } else { let _ = a.snap().take("didn't work")?; a.snap().back(a.s.snap)?; end = "Taken back after ${span(ms() - t0)}: it broke the check." }
+        break
+    }
+    if big_ { a.s.quick = false; a.since = 0; return false }
+    if a.quit && !ok { a.save(); return true } // opening it again puts everything back
+    if end.is_empty() {
+        let _ = a.snap().take("stopped")?
+        a.snap().back(a.s.snap)?
+        end = if a.stop { "Stopped. Nothing has changed." } else if !why.is_empty() { "Nothing changed: $why" } else { a.no_agents() }
+    }
+    let _ = a.snap().take("after")?
+    a.s.files = a.snap().changed(a.s.snap)
+    a.s.quick = false
+    a.s.mode = "idle"
+    a.s.ended = true
+    a.s.took = ms() - t0
+    a.s.result = if ok { "ok" } else { "trouble" }
+    a.s.note = end.clone()
+    a.since = 0
+    a.stop = false
+    a.say(HUB, end, YOU)
+    a.ui.bell = true
+    a.save()
+    true
+}
+fn App.fire(mut a: App, who: u64, title: str, body: str) -> Answer needs { World } {
+    a.out(who, title, .Job)
+    a.act[who] = title.clone()
+    let model = if who == CLAUDE { "haiku" } else if who == CODEX { let m = a.codex_model(); if a.models.len() > 1 { a.models[1].clone() } else { m } } else { "" }
+    let prompt = "You're one agent in an automatic pipeline. No person reads what you write: work with your tools, then output only the JSON. Stay in this folder. Don't commit, publish or install anything.\n---\nFiles:\n${a.tree(200)}\n---\n# $title\n\n$body\n"
+    let r = a.once(who, Job { prompt, schema: S_SNAP.clone(), model, effort: if who == CLAUDE { "none" } else { "low" }, dir: a.root.clone(), hive: a.dir.clone(), log: join(join(a.dir, "logs"), "swarm.log") }, false)
+    a.act[who] = ""
+    let t = if r.data is .Some(d) { line(jstr(d, "summary"), 200) } else { r.error.clone() }
+    a.out(who, if t.is_empty() { "done" } else { t }, if r.ok { .End } else { .Bad })
+    r
+}
+
+/// Puts everything back as it was before the last job. Doing it again brings the job back.
+pub fn App.undo(mut a: App) -> str needs { World } fails { Trouble } {
+    if a.s.mode == "running" { fail Trouble { why: "stop the job first (/stop)" } }
+    if !a.s.undone_from.is_empty() {
+        a.snap().back(a.s.undone_from)?
+        a.s.undone_from = ""
+        a.save()
+        return "Everything is back."
+    }
+    if a.s.snap.is_empty() { fail Trouble { why: "there's nothing to undo" } }
+    let now = a.snap().take("before undo")?
+    let k = a.snap().changed(a.s.snap).len()
+    a.snap().back(a.s.snap)?
+    if a.s.mode == "paused" || a.s.mode == "approve" { a.n = Night {}; a.s.mode = "idle" }
+    a.s.undone_from = now
+    a.s.ended = false
+    a.s.note = ""
+    a.save()
+    let r = "Put $k file${s_of(k)} back as before \"${line(a.s.snap_goal, 60)}\". /undo again brings it back."
+    a.say(HUB, "undone: ${a.s.snap_goal}")
+    r
+}
+
+// ── the key: on Windows it's encrypted for your account ──
+fn key_file(e: Env) -> str { join(e.conf, "nvidia.key") }
+fn powershell(e: Env, script: str, input: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$script"]
+    let k = Kid.start(command(e, Prog { file: "powershell.exe" }, args, e.tmp), input, 30000) catch { std.sys.IoError { .. } => return "" }
+    let out: Vec<str> = []
+    while !k.poll(mut out) { std.time.sleep(std.time.millis(20)) }
+    let ok = k.code() == 0
+    k.end()
+    if ok { std.text.join(out, "\n").trim() } else { "" }
+}
+pub fn load_key(e: Env) -> str needs { World } {
+    if std.sys.Env.var("NVIDIA_API_KEY") is .Some(k) { if !k.trim().is_empty() { return k.trim() } }
+    let t = read(key_file(e)).trim()
+    if t.starts_with("dpapi:") { return powershell(e, "$$s=[Console]::In.ReadToEnd().Trim() | ConvertTo-SecureString; [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($$s))", t[6..t.len()].clone()) }
+    if t.starts_with("plain:") { t[6..t.len()].clone() } else { t }
+}
+/// Says how it was saved.
+pub fn save_key(e: Env, key: str) -> str needs { World } {
+    let _ = try std.sys.Fs.make_dir_all(e.conf)
+    let f = key_file(e)
+    if e.win {
+        let c = powershell(e, "$$k=[Console]::In.ReadToEnd().Trim(); ConvertTo-SecureString $$k -AsPlainText -Force | ConvertFrom-SecureString", key)
+        if c.len() > 100 { let _ = write(f, "dpapi:$c\n"); return "encrypted for your Windows account" }
+    }
+    remove(f)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f), .CreateNew, 0o600) catch { std.sys.IoError { .. } => return "NOT saved: can't write $f" }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("plain:$key\n"))
+    std.sys.Fs.close_quiet(move fd)
+    if e.win { "NOT encrypted, because Windows refused: $f" } else { "readable only by you: $f" }
+}
+
+test "never works in your home folder, a drive or a system folder" {
+    for d in ["C:\\", "C:\\Users\\me", "C:\\Users", "C:\\Users\\me\\Documents\\", "C:\\Windows\\System32", "c:/program files/x"] { assert not_a_project("C:\\Users\\me", d) }
+    assert !not_a_project("C:\\Users\\me", "C:\\Users\\me\\Documents\\hive\\jot")
+    assert not_a_project("/home/me", "/") && not_a_project("/home/me", "/home/me/") && !not_a_project("/home/me", "/home/me/code/x")
+}

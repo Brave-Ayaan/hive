@@ -1,0 +1,41 @@
+namespace hive
+
+test "a child's lines arrive whole, with its exit code" {
+    provide { std.sys.Host } {
+        let e = Env.read()
+        let c = command(e, Prog { file: "/bin/sh" }, ["-c", "cat; printf 'é1\\r\\ntwo'; echo oops >&2; exit 3"], "/tmp", ["HIVE_X=1"])
+        let k = Kid.start(c, "from stdin\n", 5000)?
+        let out: Vec<str> = []
+        while !k.poll(mut out) { std.time.sleep(std.time.millis(5)) }
+        let code = k.code()
+        let err = k.errors()
+        k.end()
+        assert std.text.join(out, "|") == "from stdin|é1|two"
+        assert code == 3
+        assert err == "oops"
+    }
+}
+test "a child that hangs is ended with everything it started" {
+    provide { std.sys.Host } {
+        let e = Env.read()
+        let k = Kid.start(command(e, Prog { file: "/bin/sh" }, ["-c", "sleep 987 & sleep 987"], "/tmp"), "", 200)?
+        let out: Vec<str> = []
+        while !k.poll(mut out) { std.time.sleep(std.time.millis(5)) }
+        assert k.why == "timeout"
+        k.end()
+        std.time.sleep(std.time.millis(100))
+        assert run(command(e, Prog { file: "/usr/bin/pgrep" }, ["-f", "sleep 987"], "/tmp")).code == 1
+    }
+}
+test "a grandchild that keeps the pipes open doesn't keep hive waiting" {
+    provide { std.sys.Host } {
+        let e = Env.read()
+        let k = Kid.start(command(e, Prog { file: "/bin/sh" }, ["-c", "sleep 60 & echo hi"], "/tmp"), "", 20000)?
+        let out: Vec<str> = []
+        let t = ms()
+        while !k.poll(mut out) { std.time.sleep(std.time.millis(20)) }
+        assert ms() - t < 6000
+        assert k.code() == 0 && out[0] == "hi"
+        k.end()
+    }
+}

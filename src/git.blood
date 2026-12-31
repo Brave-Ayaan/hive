@@ -1,0 +1,168 @@
+/// A private git history in .hive/git, separate from the project's own. It's how undo works, how a bad change is taken
+/// back, and how the pieces of a swarm are put together.
+namespace hive
+
+pub struct Snaps {
+    root: str
+    dir: str
+    git: Prog
+    env: Env
+    old: bool = false
+}
+
+pub fn Snaps.new(e: Env, root: str) -> Snaps needs { std.sys.Fs } fails { Trouble } {
+    let g = which(e, "git") ?? fail Trouble { why: "hive needs git: winget install Git.Git" }
+    let env = Env { win: e.win, home: e.home.clone(), conf: e.conf.clone(), tmp: e.tmp.clone(), path: e.path.clone(), fake: e.fake.clone(), fake_file: e.fake_file.clone(), nim: e.nim.clone(), vars: e.vars.filter { v => !v.starts_with("GIT_") } }
+    Snaps { root: root.clone(), dir: join(join(root, ".hive"), "git"), git: move g, env }
+}
+
+/// Runs git. `tree` and `index` point it at a worker's copy instead of the project.
+pub fn Snaps.raw(s: Snaps, args: Vec<str>, tree: str = "", index: str = "") -> Ran needs { std.sys.Process } {
+    let at = if tree.is_empty() { s.root.clone() } else { tree.clone() }
+    let all: Vec<str> = ["--git-dir=${s.dir}", "--work-tree=$at", "-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", "-c", "user.name=hive", "-c", "user.email=hive@localhost"]
+    for a in args { all.push(a.clone()) }
+    let extra: Vec<str> = []
+    if !index.is_empty() { extra.push("GIT_INDEX_FILE=$index") }
+    run(command(s.env, s.git, all, at, extra))
+}
+pub fn Snaps.run(s: Snaps, args: Vec<str>, tree: str = "", index: str = "") -> str needs { std.sys.Process } fails { Trouble } {
+    let r = s.raw(args, tree, index)
+    if r.code != 0 { fail Trouble { why: line(if r.err.trim().is_empty() { "git failed" } else { r.err.clone() }, 200) } }
+    r.out.clone()
+}
+pub fn Snaps.head(s: Snaps) -> str needs { std.sys.Process } fails { Trouble } { s.run(["rev-parse", "HEAD"])?.trim() }
+
+/// Saves everything as it is now and gives the saved step's name.
+pub fn Snaps.take(s: Snaps, label: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !exists(join(s.dir, "HEAD")) {
+        let _ = try std.sys.Fs.make_dir_all(s.dir)
+        let _ = s.run(["init", "-q", "--template="])?
+        let info = join(s.dir, "info")
+        let _ = write(join(info, "exclude"), ".hive/\nnode_modules/\ntarget/\n.venv/\n__pycache__/\n")
+        let _ = write(join(info, "attributes"), "* -text -filter -ident\n") // every byte stays as it is, line endings too
+    }
+    for i in 0..6 { // a locked file (antivirus, an open program) mustn't stop everything
+        let r = if i > 3 { s.raw(["add", "-A", "--ignore-errors"]) } else { s.raw(["add", "-A"]) }
+        if r.code == 0 { break }
+        std.time.sleep(std.time.millis(200))
+    }
+    let _ = s.run(["commit", "-q", "--allow-empty", "--no-verify", "-m", "$label"])?
+    s.head()?
+}
+pub fn Snaps.back(s: Snaps, to: str) needs { std.sys.Process, std.sys.Clock } fails { Trouble } {
+    for _ in 0..6 {
+        if s.raw(["read-tree", "-u", "--reset", "$to"]).code == 0 { return }
+        std.time.sleep(std.time.millis(300))
+    }
+    let _ = s.run(["read-tree", "-u", "--reset", "$to"])?
+}
+pub fn Snaps.changed(s: Snaps, from: str) -> Vec<str> needs { std.sys.Process } {
+    let r = s.raw(["diff", "--name-only", "-z", "$from", "HEAD"])
+    r.out.split("\u{0}").filter { f => !f.is_empty() }
+}
+/// Lines written between two steps, without lock files and hive's own notes.
+pub fn Snaps.lines(s: Snaps, from: str, to: str = "HEAD") -> u64 needs { std.sys.Process } {
+    let n: u64 = 0
+    for l in s.raw(["diff", "--numstat", "$from", "$to"]).out.lines() {
+        let p = l.split("\t")
+        if p.len() < 3 || has_any(p[2], ["lock", ".min.", "HANDOFF.md", "PROMPT.md"]) { continue }
+        n += std.num.min(std.num.parse_u64(p[0]) ?? 0, 5000)
+    }
+    n
+}
+/// Puts one saved step on top of what's there now. `.None` when both changed the same lines. With `base`, takes the
+/// difference between `base` and `step`: that's how a single piece comes out again.
+pub fn Snaps.join(s: Snaps, step: str, label: str, base: str = "") -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let _ = s.take("before a merge")?
+    let head = s.head()?
+    let args: Vec<str> = ["merge-tree", "--write-tree"]
+    if !base.is_empty() { args.push("--merge-base=$base") }
+    args.push(head.clone())
+    args.push(step.clone())
+    let r = s.raw(args)
+    if r.code == 1 { return .None }
+    if r.code != 0 {
+        if has_any(r.err, ["unknown option", "usage:"]) { fail Trouble { why: "your git is too old for more than one worker: winget upgrade Git.Git" } }
+        fail Trouble { why: line(r.err, 200) }
+    }
+    let tree = r.out.lines()[0].trim()
+    let now = s.run(["commit-tree", "$tree", "-p", "$head", "-m", "$label"])?.trim()
+    s.back(now)?
+    let _ = s.run(["update-ref", "HEAD", "$now"])?
+    .Some(now)
+}
+/// Takes one piece out and keeps all the others.
+pub fn Snaps.without(s: Snaps, step: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    try {
+        let parent = s.run(["rev-parse", "$step^"])?.trim()
+        s.join(parent, "one piece taken out", step)?.is_some()
+    } catch { Trouble { .. } => false }
+}
+
+/// A worker's own copy of the project: only files, no link to any git history.
+pub struct Copy { dir: str = "", index: str = "", base: str = "", links: Vec<str> = Vec.new<str>() }
+
+fn link_dir(s: Snaps, from: str, to: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if s.env.win { // a junction needs no admin rights
+        let sys = std.sys.command("cmd.exe")
+        for a in ["/d", "/c", "mklink", "/J", "$to", "$from"] { sys.args.push(a.clone()) }
+        return run(sys).code == 0
+    }
+    (try std.sys.Fs.symlink(from, to)).is_ok()
+}
+pub fn Snaps.lend(s: Snaps, at: str, id: u64) -> Copy needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let c = Copy { dir: join(at, "$id"), index: join(s.dir, "copy-${std.sys.Process.pid()}-$id.idx"), base: s.head()? }
+    let _ = try std.sys.Fs.make_dir_all(c.dir)
+    let _ = s.run(["read-tree", "${c.base}"], c.dir, c.index)?
+    let _ = s.run(["checkout-index", "-a", "-f", "-u"], c.dir, c.index)?
+    for l in ["node_modules", ".venv"] {
+        let from = join(s.root, l)
+        if exists(from) { let to = join(c.dir, l); if link_dir(s, from, to) { c.links.push(to) } }
+    }
+    c
+}
+/// Links go first, so deleting the copy can never reach the real folder.
+fn Copy.unlink(mut c: Copy, win: bool) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let clear = true
+    for l in c.links {
+        if win { let r = std.sys.command("cmd.exe"); for a in ["/d", "/c", "rmdir", "$l"] { r.args.push(a.clone()) }; let _ = run(r) }
+        else if (try std.sys.Fs.lstat(l)) is .Ok(x) { if x.kind is .Symlink { remove(l) } }
+        if exists(l) { clear = false }
+    }
+    clear
+}
+/// The saved step with this worker's changes, or nothing when he changed nothing.
+pub fn Snaps.collect(s: Snaps, mut c: Copy, title: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let _ = c.unlink(s.env.win)
+    for f in s.run(["ls-files", "-z", "--", "HANDOFF.md", "PROMPT.md", "*/PROMPT.md"], c.dir, c.index)?.split("\u{0}") { // hive keeps these itself
+        if !f.is_empty() { let _ = s.raw(["checkout-index", "-f", "--", "$f"], c.dir, c.index) }
+    }
+    let _ = s.run(["add", "-A"], c.dir, c.index)?
+    let tree = s.run(["write-tree"], c.dir, c.index)?.trim()
+    if tree == s.run(["rev-parse", "${c.base}^{tree}"])?.trim() { return .None }
+    .Some(s.run(["commit-tree", "$tree", "-p", "${c.base}", "-m", "$title"])?.trim())
+}
+pub fn Snaps.drop(s: Snaps, mut c: Copy) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let clear = c.unlink(s.env.win)
+    remove(c.index)
+    if !clear { return }
+    for _ in 0..4 { if (try std.sys.Fs.remove_tree(c.dir)).is_ok() { return }; std.time.sleep(std.time.millis(150)) }
+}
+
+/// Removes copies left behind by a hive that crashed. Folders are named project-pid.
+pub fn sweep(e: Env) needs { std.sys.Process, std.sys.Fs } {
+    let root = join(e.tmp, "hive")
+    for d in std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>() {
+        let at = d.name.rfind("-") catch { NotFound { .. } => continue }
+        let pid = std.num.parse_u64(d.name[at + 1..d.name.len()].clone()) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if (try std.sys.Process.kill(pid, 0)).is_ok() { continue }
+        let dir = join(root, d.name)
+        let clear = true
+        for c in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
+            let p = join(dir, c.name)
+            let k = Copy { dir: p.clone(), links: [join(p, "node_modules"), join(p, ".venv")] }
+            if !k.unlink(e.win) { clear = false }
+        }
+        if clear { let _ = try std.sys.Fs.remove_tree(dir) }
+    }
+}

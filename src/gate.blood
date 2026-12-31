@@ -1,0 +1,198 @@
+/// The gate: the free model's key stays in hive.
+///
+/// The intern runs commands by himself, so he never gets the key. He talks to this small server on your own PC, and it
+/// adds the key on the way out. It also spreads the requests, because the free key allows about 40 a minute.
+/// The secure connection is curl's, which comes with Windows. curl gets the key through a pipe, never as an argument.
+namespace hive
+
+const PER_MINUTE: u64 = 36
+
+linear struct Conn {
+    fd: std.os.Fd
+    got: std.bytes.Bytes
+    /// the running curl, if there is one
+    up: Vec<std.sys.IoChild>
+    body: str = ""
+    reply: std.bytes.Bytes
+    /// the answer's head has gone out
+    begun: bool = false
+    out: std.bytes.Bytes
+    at: u64 = 0
+    tries: u64 = 0
+    again: u64 = 0
+    last: bool = false
+    since: u64
+}
+pub linear struct Gate {
+    fd: Vec<std.os.Fd>
+    pub port: u64 = 0
+    pub pass: str = ""
+    conns: Vec<Conn>
+    pub times: Vec<u64>
+    n: u64 = 0
+    pub seen: u64 = 0
+}
+
+pub fn Gate.closed() -> Gate { Gate { fd: Vec.new_linear<std.os.Fd>(), conns: Vec.new_linear<Conn>(), times: [] } }
+
+pub fn Gate.open(mut g: Gate) -> bool needs { std.sys.Net, std.sys.Random } {
+    if g.port != 0 { return true }
+    let raw = std.sys.Random.bytes(24) catch { std.os.Errno { .. } => return false }
+    g.pass = std.text.to_hex(raw)
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return false }
+    let port = std.sys.Net.local_port(fd) ?? 0
+    if port == 0 || (try std.sys.Net.set_nonblocking(fd, true)).is_err() { std.sys.Net.close_quiet(move fd); return false }
+    g.fd.push_linear(move fd)
+    g.port = port.to_u64()
+    true
+}
+/// Is there room for one more request this minute?
+pub fn Gate.turn(mut g: Gate) -> bool needs { std.sys.Clock } {
+    let now = ms()
+    g.times.retain { t => now - t < 60000 }
+    if g.times.len() >= PER_MINUTE { return false }
+    g.times.push(now)
+    true
+}
+
+/// curl for one request to NVIDIA. The key is in the text for curl's stdin (the second value).
+pub fn curl(e: Env, key: str, path: str, body_file: str) -> Option<(std.sys.Command, str)> needs { std.sys.Fs } {
+    let p = which(e, "curl")?
+    let args: Vec<str> = ["-q", "-sS", "-N", "-i", "--suppress-connect-headers", "--connect-timeout", "20", "--max-time", "1500", "-K", "-"]
+    if !body_file.is_empty() { args.push("--data-binary"); args.push("@$body_file") }
+    let cfg = "url = \"${e.nim}$path\"\nheader = \"authorization: Bearer $key\"\nheader = \"content-type: application/json\"\nheader = \"expect:\"\n"
+    .Some((command(e, p, args, e.tmp), cfg))
+}
+/// Splits curl's output into status, content type, retry-after and where the body starts, once the head is complete.
+pub fn head_of(b: std.bytes.Bytes) -> Option<(u64, str, u64, u64)> {
+    let t = b.view_of()
+    let from: u64 = 0
+    while true {
+        let end = from
+        while end + 3 < t.len() && !(t[end] == 13 && t[end + 1] == 10 && t[end + 2] == 13 && t[end + 3] == 10) { end += 1 }
+        if end + 3 >= t.len() { return .None }
+        let status: u64 = 0
+        let kind = "application/json"
+        let wait: u64 = 0
+        let lines = std.text.from_utf8_lossy(t[from..end].to_vec()).lines()
+        for i in 0..lines.len() {
+            if i == 0 { let w = lines[0].split_whitespace(); if w.len() > 1 { status = std.num.parse_u64(w[1]) ?? 0 }; continue }
+            let low = std.text.ascii_lower_str(lines[i])
+            if low.starts_with("content-type:") { kind = lines[i][13..lines[i].len()].clone().trim() }
+            if low.starts_with("retry-after:") { wait = std.num.parse_u64(low[12..low.len()].clone().trim()) ?? 0 }
+        }
+        if status >= 200 { return .Some((status, kind, wait, end + 4)) }
+        from = end + 4 // 1xx: the real head comes after it
+    }
+    .None
+}
+
+fn Conn.answer(mut c: Conn, code: u64, why: str) {
+    c.out.push_str("HTTP/1.1 $code x\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"error\":{\"message\":${std.json.encode(why)}}}")
+    c.begun = true
+    c.last = true
+}
+/// One step for one connection. True when it's over.
+fn Conn.step(mut c: Conn, mut g_times: Vec<u64>, pass: str, e: Env, key: str, tmp: str, id: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    if c.at < c.out.len() { // what's waiting to go to the intern
+        match try std.sys.Net.send_from(c.fd, c.out, c.at) {
+            .Ok(n) => { c.at += n }
+            .Err(x) => { if !(x.kind is .WouldBlock) { return true } }
+        }
+        if c.at < c.out.len() { return ms() - c.since > 1800000 }
+        c.out.clear()
+        c.at = 0
+    }
+    if c.last { return true }
+    if c.body.is_empty() { // still reading the request
+        match try std.sys.Net.recv(c.fd, mut c.got) {
+            .Ok(n) => { if n == 0 { return true } }
+            .Err(x) => { return !(x.kind is .WouldBlock) || ms() - c.since > 60000 }
+        }
+        if c.got.len() > 64000000 { return true }
+        let t = c.got.view_of()
+        let end: u64 = 0
+        while end + 3 < t.len() && !(t[end] == 13 && t[end + 1] == 10 && t[end + 2] == 13 && t[end + 3] == 10) { end += 1 }
+        if end + 3 >= t.len() { return false }
+        let head = std.text.from_utf8_lossy(t[0..end].to_vec()).lines()
+        let len: u64 = 0
+        let ok = false
+        for l in head {
+            let low = std.text.ascii_lower_str(l)
+            if low.starts_with("content-length:") { len = std.num.parse_u64(low[15..low.len()].clone().trim()) ?? 0 }
+            if low.starts_with("authorization:") { ok = l[14..l.len()].clone().trim() == "Bearer $pass" }
+        }
+        if !ok { c.answer(401, "not for you"); return false }
+        if !head[0].starts_with("POST /v1/chat/completions ") { c.answer(404, "only chat"); return false }
+        if t.len() < end + 4 + len { return false }
+        c.body = join(tmp, "ask-$id.json")
+        if !write(c.body, std.text.from_utf8_lossy(t[end + 4..end + 4 + len].to_vec())) { c.answer(500, "can't write the request"); return false }
+        c.got.clear()
+    }
+    if c.up.is_empty_linear() {
+        if ms() < c.again { return false }
+        let now = ms()
+        g_times.retain { x => now - x < 60000 }
+        if g_times.len() >= PER_MINUTE { return false }
+        g_times.push(now)
+        let .Some((cmd, cfg)) = curl(e, key, "/chat/completions", c.body) else { c.answer(502, "curl isn't installed"); return false }
+        match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+            .Ok(io) => { let _ = try io.write_all(std.bytes.of_str(cfg)); io.close_stdin(); c.up.push_linear(move io) }
+            .Err(x) => { c.answer(502, "$x") }
+        }
+        return false
+    }
+    let eof = false
+    match try c.up[0].read_stdout_within(mut c.reply, 0) {
+        .Ok(n) => { if n == 0 { eof = true } }
+        .Err(x) => { if x.kind is .TimedOut { return false }; eof = true }
+    }
+    if !c.begun {
+        if head_of(c.reply) is .Some((status, kind, wait, from)) {
+            if status == 429 && c.tries < 3 {
+                c.tries += 1
+                let secs = if wait > 0 { std.num.min(wait, 60) } else { 5 * c.tries * c.tries }
+                c.again = ms() + secs * 1000
+                c.reply.clear()
+                if (try c.up.pop_linear()) is .Ok(io) { std.sys.IoChild.abort(move io) }
+                return false
+            }
+            c.out.push_str("HTTP/1.1 $status x\r\ncontent-type: $kind\r\nconnection: close\r\n\r\n")
+            let rest = c.reply.view_of()[from..c.reply.len()].to_vec()
+            c.reply.clear()
+            c.reply.push_bytes(rest)
+            c.begun = true
+        } else if eof { c.answer(502, "NVIDIA can't be reached"); return false } else { return false }
+    }
+    c.out.push_bytes(c.reply.view_of())
+    c.reply.clear()
+    if eof { c.last = true }
+    false
+}
+fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let Conn { fd, up, body, .. } = move c
+    std.Vec.drain_with(move up) { move io => { std.sys.IoChild.abort(move io) } }
+    if !body.is_empty() { remove(body) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Keeps every connection moving. Called all the time while anything runs; never waits.
+pub fn Gate.pump(mut g: Gate, e: Env, key: str, tmp: str) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    if g.port == 0 { return }
+    while true {
+        match move (try std.sys.Net.accept_nonblocking(g.fd[0])) {
+            .Ok(fd) => { g.conns.push_linear(Conn { fd: move fd, got: std.bytes.Bytes.new(), up: Vec.new_linear<std.sys.IoChild>(), reply: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), since: ms() }); g.seen += 1 }
+            .Err(_e) => { break }
+        }
+    }
+    let i: u64 = 0
+    while i < g.conns.len_linear() {
+        g.n += 1
+        if g.conns[i].step(mut g.times, g.pass, e, key, tmp, g.n) { if (try g.conns.swap_remove(i)) is .Ok(c) { c.close() } } else { i += 1 }
+    }
+}
+pub fn Gate.end(move g: Gate) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let Gate { fd, conns, .. } = move g
+    std.Vec.drain_with(move conns) { move c => { c.close() } }
+    std.Vec.drain_with(move fd) { move f => { std.sys.Net.close_quiet(move f) } }
+}

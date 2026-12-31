@@ -1,0 +1,580 @@
+/// The window: every agent in his own pane, one text box.
+namespace hive
+
+struct Seg { t: str, s: terminal.Style }
+
+fn hex(c: u32) -> terminal.Style { terminal.style_fg(terminal.hex_color(c)) }
+fn bold(s: terminal.Style) -> terminal.Style { terminal.style_full(s.fg, s.bg, terminal.ATTR_BOLD) }
+/// zinc, and one pink
+fn c_hi() -> terminal.Style { hex(0xFAFAFA) }
+fn c_text() -> terminal.Style { hex(0xD4D4D8) }
+fn c_dim() -> terminal.Style { hex(0x80808A) }
+fn c_low() -> terminal.Style { hex(0x52525B) }
+fn c_line() -> terminal.Style { hex(0x3F3F46) }
+fn c_pink() -> terminal.Style { hex(0xDF8CA3) }
+fn seg(t: str, s: terminal.Style) -> Seg { Seg { t: t.clone(), s } }
+fn wide(l: Vec<Seg>) -> u64 { let n: u64 = 0; for x in l { n += x.t.str_width() }; n }
+
+pub struct Ui {
+    host: Vec<terminal.Host>
+    scr: Vec<terminal.Screen>
+    pub dirty: bool = true
+    pub bell: bool = false
+    rev: u64 = 0
+    drawn: u64 = 0
+    tick: u64 = 0
+    title: str = ""
+    /// what's typed, one entry per character, and where the cursor is
+    input: Vec<str>
+    cur: u64 = 0
+    past: Vec<str>
+    pi: u64 = 0
+    /// typing a key: show dots
+    secret: bool = false
+    pub info: Vec<str>
+    slide: Option<u64> = .None
+    zoom: Option<u64> = .None
+    recents: Vec<Recent>
+    recents_read: bool = false
+    last_c: u64 = 0
+    last_esc: u64 = 0
+    /// lines you entered, waiting for the job to be over
+    todo: Vec<str>
+    pub all_night: bool = false
+}
+pub fn Ui.none() -> Ui { Ui { host: [], scr: [], input: [], past: [], info: [], recents: [], todo: [] } }
+pub fn Ui.open() -> Ui needs { World } fails { Trouble } {
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    if !h.is_tty() { let _ = terminal.Host.close(move h); fail Trouble { why: "hive needs a terminal. Without a window: hive run \"…\" --yes" } }
+    let z = h.size()
+    let u = Ui.none()
+    u.scr.push(terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, z.ws_col, z.ws_row))
+    u.host.push(move h)
+    u
+}
+pub fn Ui.on(u: Ui) -> bool { !u.host.is_empty() }
+pub fn Ui.close(move u: Ui) needs { World } {
+    let Ui { host, .. } = move u
+    for h in move host { let _ = terminal.Host.close(move h) }
+}
+
+// ── drawing ──
+/// Draws one line of coloured text, at most `w` wide. What doesn't fit ends in "…".
+fn put_line(mut g: terminal.Grid, x: u64, y: u64, w: u64, l: Vec<Seg>) {
+    if y >= g.rows || w == 0 { return }
+    let cut = wide(l) > w
+    let room = if cut { w - 1 } else { w }
+    let at: u64 = 0
+    for s in l {
+        if at >= room { break }
+        let k = s.t.str_width()
+        if at + k <= room { let _ = terminal.put_str_clipped(mut g, x + at, y, room - at, s.t, s.s); at += k }
+        else { at += terminal.put_str_clipped(mut g, x + at, y, room - at, s.t, s.s); break }
+    }
+    if cut { let _ = terminal.put_str_clipped(mut g, x + std.num.min(at, room), y, 1, "…", c_low()) }
+}
+fn spin(tick: u64) -> str { let s = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"; let i = tick % 10 * 3; s[i..i + 3].clone() }
+fn part(x: f64, y: f64, k: f64) -> u8 { (x + (y - x) * k + 0.5).to_u8() }
+/// Between zinc and pink.
+fn mix(t: f64) -> terminal.Style {
+    let k = std.num.clamp(t, 0.0, 1.0)
+    terminal.style_fg(terminal.rgb(part(82.0, 223.0, k), part(82.0, 140.0, k), part(91.0, 163.0, k)))
+}
+
+fn App.live(a: App, w: u64) -> bool { !a.act[w].is_empty() }
+fn App.model_of(a: App, w: u64) -> str {
+    if w == CLAUDE { a.cfg.agents.claude.model.clone() }
+    else if w == CODEX { if a.cfg.agents.codex.model != "auto" { a.cfg.agents.codex.model.clone() } else if a.models.is_empty() { "" } else { a.models[0].clone() } }
+    else if w == INTERN { if !a.cfg.agents.opencode.model.is_empty() { base_name(a.cfg.agents.opencode.model) } else if a.key.is_empty() { "" } else { "${base_name(free_model(a.cfg)).split("-550b")[0].clone()} · free" } }
+    else { "" }
+}
+fn row_segs(r: Row, w: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = match r.kind { .Job => [seg("▸ ", c_pink()), seg(r.text, c_hi())], .End => [seg("✓ ", c_dim()), seg(r.text, c_text())], .Bad => [seg("✗ ", c_pink()), seg(r.text, c_text())], .Note => [seg("  ${r.text}", c_low())] }
+    if !r.now.is_empty() { out.push(seg("  ${r.now}", if r.kind == .Job { c_low() } else { c_dim() })) }
+    if r.kind == .End && r.took > 999 && w > 32 { // how long it took, on the right
+        let t = span(r.took)
+        let room = w - 9
+        if wide(out) > room { out = cut_to(out, room) }
+        out.push(seg(" ".repeat(w - wide(out) - t.str_width()), c_low()))
+        out.push(seg(t, c_low()))
+    }
+    out
+}
+fn cut_to(l: Vec<Seg>, w: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let at: u64 = 0
+    for s in l {
+        let k = s.t.str_width()
+        if at + k < w { out.push(seg(s.t, s.s)); at += k; continue }
+        let t = ""
+        for ch in s.t.chars() { let one = std.text.from_scalar(ch); if at + t.str_width() + one.str_width() >= w { break }; t.push(one) }
+        out.push(seg("$t…", s.s))
+        break
+    }
+    out
+}
+fn App.pane(mut a: App, w: u64, x: u64, y: u64, cw: u64, ch: u64) needs { World } {
+    if ch < 3 || cw < 12 { return }
+    let live = a.live(w)
+    let edge = if live { c_low() } else { c_line() }
+    let run = a.s.mode == "running"
+    let out = w < HUB && (!a.has[w] || !a.cfg.agent(w).on || !a.bench[w].why.is_empty())
+    let left: Vec<Seg> = [seg(if live { spin(a.ui.tick) } else if out { "○" } else { "●" }, if live { c_pink() } else if out { c_low() } else { c_dim() }), seg(" ${label(w)}", if live { bold(c_hi()) } else { c_text() })]
+    let sub = if w == HUB { if a.root.is_empty() { "" } else { match a.s.mode { "running" => "working", "approve" => "ready to start", _ => a.s.mode.clone() } } } else if !a.has[w] { "not installed" } else if !a.cfg.agent(w).on { "off" } else if !a.bench[w].why.is_empty() { a.bench[w].why.clone() } else { a.model_of(w) }
+    let right = if w == HUB { if run { span(a.worked()) } else if a.s.ended { span(a.s.took) } else { "" } } else if w == INTERN { "∞ UUC" } else {
+        let p: Vec<str> = []
+        if a.uuc.left[w] is .Some(l) { if l.left is .Some(n) { p.push("${if l.sure { "" } else { "~" }}${kilo(about(n))} UUC") } }
+        if fullest(a.uses[w].w) is .Some(f) { p.push("${round(100.0 - f.percent)}% left") }
+        std.text.join(p, " · ")
+    }
+    let rw = right.str_width()
+    if !sub.is_empty() { let room = if cw > 14 + label(w).len() + rw { cw - 14 - label(w).len() - rw } else { 0 }; if room > 3 { left.push(seg(" ", c_dim())); for s in cut_to([seg(sub, c_dim())], room + 1) { left.push(seg(s.t, s.s)) } } }
+    terminal.draw_box(mut a.ui.scr[0].grid, terminal.rect(x, y, cw, ch), .Rounded, edge)
+    put_line(mut a.ui.scr[0].grid, x + 2, y, 1, [seg(" ", edge)])
+    put_line(mut a.ui.scr[0].grid, x + 3, y, wide(left), left)
+    put_line(mut a.ui.scr[0].grid, x + 3 + wide(left), y, 1, [seg(" ", edge)])
+    if rw > 0 && wide(left) + rw + 10 <= cw { put_line(mut a.ui.scr[0].grid, x + cw - rw - 4, y, rw + 2, [seg(" $right ", c_dim())]) }
+    let iw = cw - 4
+    let ih = ch - 2
+    let body: Vec<Vec<Seg>> = []
+    if w == HUB { body = a.hub_pane(iw, ih) } else {
+        let n = a.panes[w].len()
+        for i in (if n > ih { n - ih } else { 0 })..n { body.push(row_segs(a.panes[w][i], iw)) }
+        if body.is_empty() { body.push([seg(match w { 0 => "Senior developer: designs, reviews, decides.", 1 => "Senior developer: reviews and argues with Claude.", _ => "The intern: writes every line, all night, for free." }, c_low())]) }
+    }
+    if body.is_empty() { body.push([seg("The hub: no AI, no tokens. Hands out the work, merges it, runs the tests.", c_low())]) }
+    let skip = if body.len() > ih { body.len() - ih } else { 0 }
+    for i in skip..body.len() { put_line(mut a.ui.scr[0].grid, x + 2, y + 1 + i - skip, iw, body[i]) }
+    if w < INTERN && cw >= 24 { // what's left of the limit
+        if fullest(a.uses[w].w) is .Some(f) {
+            let g = std.num.min(20, cw - 16)
+            let full = round((100.0 - f.percent) / 100.0 * g.to_f64())
+            let low = round((100.0 - a.cfg.night.limit) / 100.0 * g.to_f64())
+            put_line(mut a.ui.scr[0].grid, x + cw - g - 4, y + ch - 1, 1, [seg(" ", edge)])
+            for i in 0..g { put_line(mut a.ui.scr[0].grid, x + cw - g - 3 + i, y + ch - 1, 1, [seg("━", if i >= full { c_line() } else if i < low { c_low() } else if f.percent >= a.cfg.night.limit - 10.0 { c_pink() } else { c_dim() })]) }
+            put_line(mut a.ui.scr[0].grid, x + cw - 3, y + ch - 1, 1, [seg(" ", edge)])
+        }
+    }
+}
+fn App.hub_pane(a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
+    let out: Vec<Vec<Seg>> = []
+    if a.root.is_empty() { return out }
+    if !a.act[HUB].is_empty() { out.push([seg("${spin(a.ui.tick)} ", c_pink()), seg(a.act[HUB], c_text())]) }
+    if a.sw.live && a.s.mode == "running" { // the swarm: one square per piece
+        let k: [u64; 4] = [0, 0, 0, 0]
+        for p in a.sw.p { let i: u64 = match p.st { .Work => 0, .Wait => 1, .Failed => 2, .Done => 3 }; k[i] += 1 }
+        let l: Vec<Seg> = [seg("${k[3]}", bold(c_hi())), seg("/${a.sw.p.len()} ${a.sw.label} · ", c_dim()), seg("${k[0]} working", c_pink())]
+        if k[1] > 0 { l.push(seg(" · ${k[1]} waiting", c_dim())) }
+        if k[2] > 0 { l.push(seg(" · ${k[2]} given up", c_dim())) }
+        l.push(seg(" · ${span(ms() - a.sw.start)}", c_dim()))
+        out.push(l)
+        let per = std.num.max(4, w / 2)
+        let most = std.num.clamp(if h > 5 { h - 5 } else { 1 }, 1, 4) * per
+        let r: Vec<Seg> = []
+        for i in 0..std.num.min(most, a.sw.p.len()) {
+            let p = a.sw.p[i]
+            r.push(match p.st { .Work => seg("■ ", if (a.ui.tick / 2 + p.id) % 4 < 2 { c_pink() } else { c_dim() }), .Wait => seg("■ ", c_line()), .Failed => seg("✗ ", c_pink()), .Done => if p.split > 0 { seg("◆ ", c_low()) } else { seg("■ ", c_text()) } })
+            if (i + 1) % per == 0 { out.push(r); r = [] }
+        }
+        if !r.is_empty() { out.push(r) }
+        if h > out.len() + 1 { out.push([]) }
+    } else if a.busy() && !a.n.tasks.is_empty() && (a.n.stage == "build" || a.n.stage == "refine") { // the tasks around where it is
+        let n = a.n.tasks.len()
+        let most = std.num.max(2, std.num.min(n, if h > 4 { h - 4 } else { 2 }))
+        let from = if n > most { std.num.min(if a.n.i > 0 { a.n.i - 1 } else { 0 }, n - most) } else { 0 }
+        for i in from..std.num.min(n, from + most) {
+            let now = i == a.n.i && a.s.mode == "running" && a.n.stage == "build"
+            let done_ = a.n.tasks[i].ok || i < a.n.i
+            out.push([seg(if done_ { "✓ " } else if now { "${spin(a.ui.tick)} " } else { "○ " }, if done_ { c_dim() } else if now { c_pink() } else { c_low() }), seg("${pad2(i + 1)}  ", c_low()), seg(a.n.tasks[i].title, if now { c_hi() } else if done_ { c_dim() } else { c_text() })])
+        }
+        if a.s.mode == "approve" && !a.n.check.is_empty() { out.push([seg("then runs: ", c_low()), seg(a.n.check, c_text())]) }
+        if h > out.len() + 1 { out.push([]) }
+    }
+    if h <= out.len() { return out }
+    let left = h - out.len()
+    let k = std.num.min(17, w / 4)
+    let feed: Vec<Vec<Seg>> = []
+    for i in (if a.feed.len() > left { a.feed.len() - left } else { 0 })..a.feed.len() {
+        let m = a.feed[i]
+        let own = m.from == HUB && m.to == NOBODY
+        let ls = wrap(m.text, std.num.max(w - k - 1, 8))
+        for j in 0..std.num.min(ls.len(), 3) { feed.push([seg("${fill(head(if j == 0 { who_line(m.from, m.to) } else { "" }, k + 4), k)} ", if own { c_low() } else { c_dim() }), seg(ls[j], if own { c_dim() } else { c_text() })]) }
+    }
+    for i in (if feed.len() > left { feed.len() - left } else { 0 })..feed.len() { let l: Vec<Seg> = []; for s in feed[i] { l.push(seg(s.t, s.s)) }; out.push(l) }
+    out
+}
+/// Where the job is.
+fn App.stages(a: App) -> Vec<Seg> {
+    let all: Vec<str> = if a.n.short { ["design", "build", "review"] } else { ["design", "refine", "build", "review"] }
+    if a.n.polished { all.push("polish") }
+    if !a.n.short { for x in ["10x", "break", "speed"] { all.push(x.clone()) } }
+    all.push("final")
+    let at = all.find_index({ x => x == a.n.stage }).unwrap_or(all.len())
+    let more = if a.sw.live { "" } else { match a.n.stage { "build" => " ${std.num.min(a.n.i + 1, a.n.tasks.len())}/${a.n.tasks.len()}", "review" => " ${a.n.round + 1}", "polish" => " ${a.n.lap}", "break" => if a.n.files.is_empty() { "" } else { " ${a.n.fi}/${a.n.files.len()}" }, "speed" => if a.n.sfiles.is_empty() { "" } else { " ${a.n.sf}/${a.n.sfiles.len()}" }, _ => "" } }
+    let out: Vec<Seg> = []
+    for i in 0..all.len() {
+        if i > 0 { out.push(seg(" ─ ", c_line())) }
+        if i < at { out.push(seg("✓ ${all[i]}", c_dim())) } else if i == at { out.push(seg("● ", c_pink())); out.push(seg("${all[i]}$more", bold(c_hi()))) } else { out.push(seg(all[i], c_low())) }
+    }
+    out
+}
+fn stop(i: u64, bw: u64) -> u64 { (i * (bw - 1) * 2 + 4) / 8 }
+fn App.slider(a: App, w: u64) -> Vec<Vec<Seg>> {
+    let at = a.ui.slide ?? 0
+    let l = level(at)
+    let bw = std.num.clamp(if w > 4 { w - 4 } else { 28 }, 28, 72)
+    let names: Vec<Seg> = [seg(" ", c_low())]
+    let x: u64 = 0
+    for i in 0..LEVELS {
+        let n = level(i).name
+        let want = if i == 0 { 0 } else if i == LEVELS - 1 { bw - n.len() } else { stop(i, bw) - n.len() / 2 }
+        if want > x { names.push(seg(" ".repeat(want - x), c_low())); x = want }
+        names.push(seg(n, if i == at { bold(c_hi()) } else { c_low() }))
+        x += n.len()
+    }
+    let bar: Vec<Seg> = [seg(" ", c_low())]
+    let end = stop(at, bw)
+    for i in 0..bw {
+        // it starts to move at the fast end
+        let wave = if at == 4 { 0.55 + 0.45 * std.f64.sin(i.to_f64() / 4.0 - a.ui.tick.to_f64() * 0.5) } else if at == 3 { 0.75 + 0.25 * std.f64.sin(i.to_f64() / 6.0 - a.ui.tick.to_f64() * 0.3) } else { 1.0 }
+        let dot = false
+        for j in 0..LEVELS { if stop(j, bw) == i { dot = true } }
+        bar.push(if i == end { seg("●", c_hi()) } else if i < end { seg("━", mix((0.25 + 0.75 * i.to_f64() / bw.to_f64()) * wave)) } else if dot { seg("•", c_low()) } else { seg("─", c_line()) })
+    }
+    let m: Vec<Seg> = []
+    let what: [str; 3] = ["speed", "usage", "risk"]
+    for i in 0..3u64 { m.push(seg("${if i == 0 { " " } else { "   " }}${what[i]} ", c_dim())); m.push(seg("▰".repeat(l.meters[i]), mix(l.meters[i].to_f64() / 4.0))); m.push(seg("▱".repeat(5 - l.meters[i]), c_line())) }
+    let out: Vec<Vec<Seg>> = [[], names, bar, [], m]
+    for t in wrap(l.does, std.num.max(w, 12) - 2) { out.push([seg(" $t", c_text())]) }
+    if l.risky { for t in wrap("Risky, and it burns through your limits. More hands at once means more that doesn't fit together: hive finds the bad piece itself, but not every bug shows up in the tests.", std.num.max(w, 12) - 2) { out.push([seg(" $t", c_pink())]) } }
+    out.push([seg(" ← → moves it · Enter keeps it · Esc leaves it as it was", c_low())])
+    out
+}
+/// Nothing open yet: who's here, and where you left off.
+fn App.welcome(mut a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
+    if !a.ui.recents_read { a.ui.recents = recents(a.env); a.ui.recents_read = true }
+    let o: Vec<Vec<Seg>> = []
+    if h >= 17 { o.push([seg("⬡   ⬡", c_line())]); o.push([seg("⬡   ", c_line()), seg("⬢", c_pink()), seg("   ⬡", c_line())]); o.push([seg("⬡   ⬡", c_line())]); o.push([]) }
+    if h >= 9 { o.push([seg("█ █ █ █ █ █▀▀", c_hi())]); o.push([seg("█▀█ █ ▀▄▀ ██▄", c_hi())]); o.push([]) }
+    o.push([seg("All your coding agents in one window.", c_dim())])
+    o.push([])
+    let team: Vec<Seg> = []
+    for n in 0..3u64 {
+        let ok = a.has[n] && a.cfg.agent(n).on
+        if n > 0 { team.push(seg("    ", c_low())) }
+        team.push(seg(if ok { "● " } else { "○ " }, if ok { c_pink() } else { c_low() }))
+        team.push(seg(label(n), if ok { c_text() } else { c_low() }))
+        let m = if ok { a.model_of(n) } else if a.cfg.agent(n).on { "not installed" } else { "off" }
+        if !m.is_empty() { team.push(seg(" $m", c_low())) }
+    }
+    o.push(team)
+    if a.has[INTERN] && a.cfg.agents.opencode.on && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() { o.push([seg("the intern works for free once you add an NVIDIA key: ", c_low()), seg("/key", c_dim())]) }
+    if !a.ui.recents.is_empty() && h > o.len() + 3 {
+        o.push([])
+        let n = std.num.min(a.ui.recents.len(), h - o.len() - 1)
+        let long: u64 = 0
+        for i in 0..n { long = std.num.max(long, std.num.min(base_name(a.ui.recents[i].path).str_width(), 40)) }
+        for i in 0..n { let r = a.ui.recents[i]; o.push([seg("/open ${i + 1}  ", c_pink()), seg(fill(base_name(r.path), long), c_text()), seg("  ${fill(r.how, 12)}  ${ago(r.ago)} ago", c_low())]) }
+    }
+    while o.len() > h { let _ = o.pop() ?? [] }
+    let top = (h - o.len()) / 2
+    let out: Vec<Vec<Seg>> = []
+    for _ in 0..top { out.push([]) }
+    for l in move o { let k = wide(l); let m: Vec<Seg> = [seg(" ".repeat(if w > k { (w - k) / 2 } else { 0 }), c_low())]; for s in l { m.push(seg(s.t, s.s)) }; out.push(m) }
+    out
+}
+fn say2(q: str, help: str, w: u64) -> Vec<Vec<Seg>> { let o: Vec<Vec<Seg>> = []; for l in wrap(q, w - 2) { o.push([seg(l, c_hi())]) }; o.push([seg(help, c_dim())]); o }
+
+fn App.draw(mut a: App) needs { World } {
+    let cols = a.ui.scr[0].cols.to_u64()
+    let rows_ = a.ui.scr[0].rows.to_u64()
+    if cols < 20 || rows_ < 6 { return }
+    terminal.clear(mut a.ui.scr[0].grid)
+    let w = cols - 2
+    let y: u64 = 0
+    let top: Vec<Seg> = [seg("⬢ ", c_pink()), seg("hive", bold(c_hi())), seg("  ${if a.root.is_empty() { "no project yet" } else { a.root.clone() }}", c_dim())]
+    let uu: Vec<Seg> = if a.uuc.total is .Some(t) { [seg("  total ", c_dim()), seg(kilo(about(t)), bold(c_hi())), seg(" UUC", c_pink()), seg(" left", c_dim())] } else { [] }
+    let uw = wide(uu)
+    put_line(mut a.ui.scr[0].grid, 1, 0, if w > uw { w - uw } else { w }, top)
+    if w > uw + 10 { put_line(mut a.ui.scr[0].grid, 1 + w - uw, 0, uw, uu) }
+    y = 1
+    if !a.root.is_empty() && (a.busy() || a.n.stage == "end" && a.s.ended && !a.n.done.is_empty()) { let s = a.stages(); put_line(mut a.ui.scr[0].grid, 1, 1, w, s); y = 2 }
+    let foot: Vec<Vec<Seg>> = []
+    let mode = a.s.mode.clone()
+    if a.ui.slide.is_some() { foot = a.slider(w) }
+    else if !a.ui.info.is_empty() { for x in a.ui.info { for l in wrap(x, w) { foot.push([seg(l, c_text())]) } } }
+    else if a.root.is_empty() { foot = say2("What do you want to make?", "plain words are fine · /help", w) }
+    else if mode == "approve" { foot = say2(a.s.note, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter starts · Esc twice drops it" }, w) }
+    else if mode == "paused" { foot = say2(if a.s.note.is_empty() { "Paused." } else { a.s.note.clone() }, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter goes on · Esc twice drops it" }, w) }
+    else if mode == "running" { foot.push([seg("${if a.s.quick { "" } else { "goes on by itself, you can leave it · " }}/stop pauses · Tab shows one agent big", c_dim())]) }
+    else if !a.s.note.is_empty() {
+        if a.s.ended && a.s.result == "ok" && !a.n.run.is_empty() && a.n.stage == "end" { foot.push([seg("Start it with  ", c_dim()), seg(a.n.run, c_pink())]) }
+        for l in say2(a.s.note, "${if a.s.ended { "${a.s.files.len()} file${s_of(a.s.files.len())} changed · /undo puts ${if a.s.files.len() == 1 { "it" } else { "them" }} back · " } else { "" }}what next?", w) { let m: Vec<Seg> = []; for s in l { m.push(seg(s.t, s.s)) }; foot.push(m) }
+    } else { foot.push([seg("What do you want to do here? · /help", c_dim())]) }
+    // a tiny window: the text box always stays
+    let all = rows_ - y - 2
+    let room = if all > 6 { all - 5 } else { 1 }
+    let i: u64 = foot.len()
+    while i > 0 && foot.len() > room { i -= 1; if foot[i].is_empty() { let _ = try foot.remove(i) } }
+    if foot.len() > room { foot.truncate(std.num.max(std.num.min(foot.len(), all), 1)) }
+    let m = if all > foot.len() { all - foot.len() } else { 0 }
+    if a.root.is_empty() && a.ui.zoom.is_none() && a.act[HUB].is_empty() {
+        let l = a.welcome(w, m)
+        for k in 0..std.num.min(l.len(), m) { put_line(mut a.ui.scr[0].grid, 1, y + k, w, l[k]) }
+    } else if a.ui.zoom is .Some(z) { a.pane(z, 1, y, w, m) }
+    else if m < 12 { let z = HUB; for k in 0..3u64 { if a.live(k) { z = k; break } }; a.pane(z, 1, y, w, m) }
+    else if cols >= 90 {
+        let l = w / 2
+        let t = m / 2
+        a.pane(CLAUDE, 1, y, l, t)
+        a.pane(CODEX, 1 + l, y, w - l, t)
+        a.pane(INTERN, 1, y + t, l, m - t)
+        a.pane(HUB, 1 + l, y + t, w - l, m - t)
+    } else { let k = m / 4; for p in 0..4u64 { a.pane(p, 1, y + k * p, w, if p == 3 { m - k * 3 } else { k }) } }
+    y += m
+    for l in foot { put_line(mut a.ui.scr[0].grid, 1, y, w, l); y += 1 }
+    let lv = level_index(a.cfg.speed) ?? 0
+    let tag: Vec<Seg> = [seg(" ", c_line()), seg("▰".repeat(lv + 1), c_pink()), seg("▱".repeat(4 - lv), c_line()), seg(" ${a.cfg.speed}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }), seg(" · shift+tab ", c_low())]
+    let tw = wide(tag)
+    put_line(mut a.ui.scr[0].grid, 1, rows_ - 2, w, [seg("─".repeat(w), c_line())])
+    if w > tw + 2 { put_line(mut a.ui.scr[0].grid, w - tw, rows_ - 2, tw, tag) }
+    put_line(mut a.ui.scr[0].grid, 1, rows_ - 1, 2, [seg("❯ ", c_pink())])
+    let x: u64 = 3
+    let from: u64 = 0
+    let space = w - 3
+    while from < a.ui.cur { let n: u64 = 1; for k in from..a.ui.cur { n += if a.ui.secret { 1 } else { a.ui.input[k].str_width() } }; if n <= space { break }; from += 1 }
+    for k in from..a.ui.input.len() + 1 {
+        let c = if k < a.ui.input.len() { if a.ui.secret { "•" } else { a.ui.input[k].clone() } } else { " " }
+        let cw = std.num.max(c.str_width(), 1)
+        if x + cw > cols { break }
+        let st = c_hi()
+        let _ = terminal.put_str(mut a.ui.scr[0].grid, x, rows_ - 1, c, if k == a.ui.cur { terminal.style_full(st.fg, st.bg, terminal.ATTR_REVERSE) } else { st })
+        x += cw
+    }
+    terminal.hide_cursor(mut a.ui.scr[0].grid)
+}
+
+// ── the loop ──
+/// Draws when something changed and hands keys over. Waits at most `wait` ms for a key.
+pub fn App.window(mut a: App, wait: u64) needs { World } {
+    let now = ms()
+    let moving = a.s.mode == "running" || a.ui.slide.is_some() || !a.act[HUB].is_empty()
+    if a.ui.dirty && now - a.ui.drawn >= 30 || moving && now - a.ui.drawn >= 90 {
+        a.ui.dirty = false
+        a.ui.drawn = now
+        a.ui.tick += 1
+        a.draw()
+        a.ui.rev += 1
+        let k = a.ui.scr[0].present(a.ui.rev)
+        if !a.ui.host[0].show(mut a.ui.scr[0], k) { a.quit = true; return }
+        let t = if a.busy() && a.s.mode == "running" { "hive · ${a.n.stage}" } else { "hive" }
+        if t != a.ui.title { a.ui.title = t.clone(); let _ = a.ui.host[0].write(std.bytes.of_str("\u{1b}]0;$t\u{7}")) }
+        if a.ui.bell { a.ui.bell = false; let _ = a.ui.host[0].write([7]) }
+    }
+    let b = std.Vec.filled<u8>(8192, 0)
+    let due = std.perf.now_ns() + std.num.max(if a.ui.dirty { std.num.min(wait, 30) } else { wait }, 1) * 1000000
+    let n = a.ui.host[0].read(a.ui.scr[0].wait_deadline(due), mut b.items.slice_mut(0, 8192))
+    if n < 0 { a.quit = true; return }
+    a.ui.scr[0].keys_from_host(a.ui.host[0])
+    while !a.quit {
+        let ev = a.ui.scr[0].read_event(b.view_of()[0..n.to_u64()])
+        match ev {
+            .None => { break }
+            .Key { code, mods, kind, .. } => { if kind != terminal.KEY_RELEASE { a.key_(code, mods); a.ui.dirty = true } }
+            .Paste { span: sp } => {
+                let t = std.text.from_utf8_lossy(a.ui.scr[0].rx.view_of()[sp.off.to_u64()..(sp.off + sp.len).to_u64()].to_vec())
+                a.ui.type_(t)
+                a.ui.dirty = true
+            }
+            .Resize { .. } => { a.ui.dirty = true }
+            _ => {}
+        }
+    }
+}
+fn Ui.type_(mut u: Ui, t: str) {
+    if u.input.len() > 20000 { return }
+    for ch in clean(t).replace("\r", "\n").replace("\n", " ").replace("\t", " ").chars() { let c = std.text.from_scalar(ch); let _ = try u.input.insert(u.cur, c); u.cur += 1 }
+}
+fn Ui.clear(mut u: Ui) { u.input = []; u.cur = 0 }
+fn Ui.fill_in(mut u: Ui, t: str) { u.clear(); u.type_(t) }
+
+fn App.key_(mut a: App, code: u32, mods: u8) needs { World } {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let shift = mods & terminal.MOD_SHIFT != 0
+    let alt = mods & terminal.MOD_ALT != 0
+    if ctrl && code == 99 { // c: twice to close
+        if !a.ui.input.is_empty() { a.ui.clear(); return }
+        if ms() - a.ui.last_c < 2000 || a.root.is_empty() && !a.ui.secret { a.quit = true } else { a.ui.last_c = ms(); a.ui.info = ["Ctrl+C again closes hive. ${if a.busy() { "The job goes on the next time you open it." } else { "" }}"] }
+        return
+    }
+    if a.ui.slide is .Some(at) {
+        if code == terminal.KEY_LEFT || code == 104 { a.ui.slide = .Some(if at > 0 { at - 1 } else { 0 }) }
+        else if code == terminal.KEY_RIGHT || code == 108 { a.ui.slide = .Some(std.num.min(at + 1, LEVELS - 1)) }
+        else if code >= 49 && code <= 53 { a.ui.slide = .Some((code - 49).to_u64()) }
+        else if code == terminal.KEY_ENTER { a.speed(level(at).name); a.ui.slide = .None }
+        else if code == terminal.KEY_ESCAPE || ctrl && code == 115 { a.ui.slide = .None }
+        return
+    }
+    if ctrl && code == 115 { a.ui.slide = .Some(level_index(a.cfg.speed) ?? 0); a.ui.info = []; return }
+    if code == terminal.KEY_TAB {
+        if shift {
+            a.ui.all_night = !a.ui.all_night
+            a.cfg.mode = if a.ui.all_night { "night" } else { "quick" }
+            a.cfg.save(a.env)
+            a.ui.info = [if a.ui.all_night { "All night: Claude and Codex design and review, the free intern builds, for hours, by itself." } else if a.fast() { "Quick: it starts at once and stops when the job is done." } else { "Quick: a design, a few tasks, a review. Minutes, not hours." }]
+        } else { a.ui.zoom = match a.ui.zoom { .None => .Some(0), .Some(z) => if z < 3 { .Some(z + 1) } else { .None } } }
+        return
+    }
+    if code == terminal.KEY_ENTER { a.enter(); return }
+    if code == terminal.KEY_ESCAPE {
+        if a.ui.secret { a.ui.secret = false; a.ui.clear(); a.ui.info = [] } else if !a.ui.input.is_empty() { a.ui.clear() } else if !a.ui.info.is_empty() { a.ui.info = [] } else if a.ui.zoom.is_some() { a.ui.zoom = .None } else if a.s.mode == "paused" || a.s.mode == "approve" { if ms() - a.ui.last_esc < 3000 { a.ui.todo.push("/drop") } else { a.ui.last_esc = ms() } }
+        return
+    }
+    a.ui.info = if a.ui.secret { a.ui.info.clone() } else { [] }
+    let n = a.ui.input.len()
+    if code == terminal.KEY_LEFT { a.ui.cur = if a.ui.cur > 0 { a.ui.cur - 1 } else { 0 }; if ctrl { while a.ui.cur > 0 && a.ui.input[a.ui.cur - 1] != " " { a.ui.cur -= 1 } } }
+    else if code == terminal.KEY_RIGHT { a.ui.cur = std.num.min(a.ui.cur + 1, n); if ctrl { while a.ui.cur < n && a.ui.input[a.ui.cur] != " " { a.ui.cur += 1 } } }
+    else if code == terminal.KEY_HOME || ctrl && code == 97 { a.ui.cur = 0 }
+    else if code == terminal.KEY_END || ctrl && code == 101 { a.ui.cur = n }
+    else if code == terminal.KEY_BACKSPACE && !ctrl { if a.ui.cur > 0 { a.ui.cur -= 1; let _ = try a.ui.input.remove(a.ui.cur) } }
+    else if code == terminal.KEY_DELETE { if a.ui.cur < n { let _ = try a.ui.input.remove(a.ui.cur) } }
+    else if ctrl && code == 117 { a.ui.clear() }
+    else if ctrl && (code == 119 || code == terminal.KEY_BACKSPACE) {
+        while a.ui.cur > 0 && a.ui.input[a.ui.cur - 1] == " " { a.ui.cur -= 1; let _ = try a.ui.input.remove(a.ui.cur) }
+        while a.ui.cur > 0 && a.ui.input[a.ui.cur - 1] != " " { a.ui.cur -= 1; let _ = try a.ui.input.remove(a.ui.cur) }
+    }
+    else if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && !a.ui.secret && !a.ui.past.is_empty() {
+        let k = a.ui.past.len()
+        a.ui.pi = if code == terminal.KEY_UP { std.num.min(a.ui.pi + 1, k) } else if a.ui.pi > 0 { a.ui.pi - 1 } else { 0 }
+        let t = if a.ui.pi == 0 { "" } else { a.ui.past[k - a.ui.pi].clone() }
+        a.ui.fill_in(t)
+    }
+    else if !ctrl && !alt && code >= 32 && code != 127 && (code < 0xE000 || code > 0xF8FF) && code < 0x110000 { a.ui.type_(std.text.from_scalar(code)) }
+}
+pub fn App.speed(mut a: App, name: str) needs { World } {
+    let .Some(i) = level_index(name) else { a.ui.info = ["speeds: low, medium, high, ultra, max"]; return }
+    a.cfg.speed = name.clone()
+    a.cfg.save(a.env)
+    a.ui.info = ["Speed: $name. ${level(i).does}"]
+    if a.s.mode == "running" { a.ui.info.push("It counts from the next step on.") }
+}
+pub fn App.ask_key(mut a: App) { a.ui.secret = true; a.ui.info = ["Paste your NVIDIA key (build.nvidia.com → Settings → API Keys) and press Enter. It stays hidden. Esc stops."] }
+/// Enter. What works in the middle of a job happens now, the rest waits for the main loop.
+fn App.enter(mut a: App) needs { World } {
+    let t = std.text.join(a.ui.input, "").trim()
+    a.ui.clear()
+    a.ui.pi = 0
+    if a.ui.secret { a.ui.secret = false; a.ui.todo.push("/thekey $t"); a.ui.info = ["Trying it…"]; return }
+    a.ui.info = []
+    if !t.is_empty() { a.ui.past.push(t.clone()) }
+    let run = a.s.mode == "running"
+    let w = t.split_whitespace()
+    let cmd = if w.is_empty() { "" } else { w[0].clone() }
+    match cmd {
+        "/help" | "/?" => { a.ui.info = [
+            "Say what you want, press Enter. All night builds a whole app by itself; quick does one job. Shift+Tab switches.",
+            "Ctrl+S opens the speed slider: from one careful agent to a swarm.",
+            "Tab shows one agent big, then the next. Esc goes back. Whatever you type during a job becomes a task.",
+            "/stop pause · Enter go on · /undo the files as they were · /open a recent project · /new [name] another one · /quit",
+            "/uuc how much work everyone has left · /speed low … max · /agents claude|codex|opencode on|off · /key your free NVIDIA key"] }
+        "/uuc" => { a.ui.info = a.uuc.table(a.cfg) }
+        "/speed" => { if w.len() > 1 { let s = std.text.ascii_lower_str(w[1]); a.speed(s) } else { a.ui.slide = .Some(level_index(a.cfg.speed) ?? 0) } }
+        "/agents" => {
+            if w.len() > 2 {
+                let who = std.text.ascii_lower_str(w[1])
+                let on = w[2] == "on"
+                match who { "claude" => { a.cfg.agents.claude.on = on }, "codex" => { a.cfg.agents.codex.on = on }, "opencode" | "intern" => { a.cfg.agents.opencode.on = on }, _ => {} }
+                a.cfg.save(a.env)
+            }
+            let l: Vec<str> = []
+            for i in 0..3u64 { l.push("${label(i)}: ${if !a.has[i] { "not installed" } else if a.cfg.agent(i).on { "on" } else { "off" }}") }
+            a.ui.info = [std.text.join(l, " · "), "/agents codex off"]
+        }
+        "/key" => { a.ask_key() }
+        "/stop" => { if run { a.stop = true; a.ui.info = [] } else { a.ui.info = ["Nothing is running."] } }
+        "/quit" | "/exit" | "/q" => { a.quit = true }
+        _ => {
+            if run {
+                if t.is_empty() { return }
+                if cmd.starts_with("/") { a.ui.info = ["stop the job first (/stop)"]; return }
+                a.queue.push(t.clone())
+                a.say(HUB, "queued: ${line(t, 80)}")
+            } else { a.ui.todo.push(t) }
+        }
+    }
+}
+/// The window itself, until you close it.
+pub fn App.loop_(mut a: App) needs { World } {
+    a.ui.all_night = a.cfg.mode != "quick"
+    a.tick(0)
+    for w in [CLAUDE, CODEX] { if a.has[w] && a.cfg.agent(w).on && !a.quit { a.usage(w) } }
+    while !a.quit {
+        a.stop = false
+        if a.ui.todo.is_empty() {
+            if a.s.mode == "idle" && !a.root.is_empty() && !a.queue.is_empty() { let q = a.queue.remove(0) ?? ""; a.do_(q) } else { a.tick(200) }
+            continue
+        }
+        let t = a.ui.todo.remove(0) ?? ""
+        a.do_(t)
+    }
+}
+fn App.do_(mut a: App, t: str) needs { World } {
+    try { a.act_(t)? } catch { Trouble { why } => { a.ui.info = [why] }, Halt {} => {} }
+    if a.s.mode == "running" && !a.quit { a.s.mode = if a.busy() { "paused" } else { "idle" }; a.save() }
+    a.ui.dirty = true
+}
+fn App.act_(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
+    let w = t.split_whitespace()
+    let cmd = if w.is_empty() { "" } else { w[0].clone() }
+    let rest = if t.len() > cmd.len() { t[cmd.len()..t.len()].clone().trim() } else { "" }
+    let mode = a.s.mode.clone()
+    match cmd {
+        "" => { if mode == "paused" || mode == "approve" { a.work() } }
+        "/thekey" => {
+            if rest.is_empty() { a.ui.info = ["Nothing typed."]; return }
+            let old = a.key.clone()
+            a.key = rest.clone()
+            a.act[HUB] = "trying the key"
+            let r = a.brain("Answer with exactly this JSON: {\"ok\": true}")
+            a.act[HUB] = ""
+            match r { .Ok(_v) => { a.ui.info = ["The key works. It's saved, ${save_key(a.env, rest)}."] }, .Err(e) => { a.key = old; a.ui.info = ["$e. The key isn't saved."] } }
+        }
+        "/drop" => { a.n = Night {}; a.s.mode = "idle"; a.s.ended = false; a.s.note = ""; a.say(HUB, "job dropped, the files stay as they are"); a.save() }
+        "/undo" => { if a.root.is_empty() { fail Trouble { why: "no project is open" } }; let r = a.undo()?; a.ui.info = [r] }
+        "/new" => { let name = if rest.is_empty() { "project" } else { rest.clone() }; a.leave(); let p = new_project(a.cfg, name)?; a.open(p)? }
+        "/open" => {
+            a.ui.recents = recents(a.env)
+            if a.ui.recents.is_empty() { fail Trouble { why: "no projects yet" } }
+            let num: Option<u64> = try std.num.parse_u64(rest)
+            let i: Option<u64> = if num is .Some(k) { if k >= 1 && k <= a.ui.recents.len() { .Some(k - 1) } else { .None } } else if rest.is_empty() { .None } else { let low = std.text.ascii_lower_str(rest); a.ui.recents.find_index { r => std.text.ascii_lower_str(base_name(r.path)).contains(low) } }
+            let .Some(k) = i else {
+                a.ui.info = []
+                for j in 0..a.ui.recents.len() { a.ui.info.push("${j + 1}  ${base_name(a.ui.recents[j].path)} · ${a.ui.recents[j].how} · ${ago(a.ui.recents[j].ago)} ago") }
+                a.ui.info.push("/open 1")
+                return
+            }
+            let p = a.ui.recents[k].path.clone()
+            a.leave()
+            a.open(p)?
+        }
+        _ => {
+            if cmd.starts_with("/") && !cmd[1..cmd.len()].contains("/") { fail Trouble { why: "$cmd isn't a command. /help shows them" } }
+            if mode == "paused" || mode == "approve" { a.queue.push(t.clone()); a.work(); return }
+            a.job(t)?
+        }
+    }
+}
+/// Your words become a job.
+pub fn App.job(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
+    let some = false
+    for w in 0..3u64 { if a.has[w] && a.cfg.agent(w).on { some = true } }
+    if !some { fail Trouble { why: "no agent is installed. hive doctor shows what's missing" } }
+    let night = if a.plain { a.cfg.mode == "night" } else { a.ui.all_night }
+    if !a.fast() && !a.has[INTERN] && a.env.fake.is_empty() { fail Trouble { why: "at low speed the intern writes the code, and OpenCode isn't installed: npm install -g opencode-ai. Or pick high speed (Ctrl+S)." } }
+    if !a.fast() && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() { fail Trouble { why: "at low speed the free intern writes the code, and he needs an NVIDIA key first: /key. Or pick high speed (Ctrl+S)." } }
+    if a.root.is_empty() { let p = new_project(a.cfg, guess_name(t))?; a.open(p)? }
+    a.stop = false
+    if !night { if a.quick(t)? { return } }
+    a.begin(t, !night)?
+    a.work()
+}

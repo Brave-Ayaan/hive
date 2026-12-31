@@ -1,0 +1,293 @@
+/// UUC, the unified usage counter.
+///
+/// 20% of Codex and 20% of Claude aren't the same amount of work, so hive turns both into one unit:
+///   1 UUC = the usage it takes that agent to get one line of code written, thinking and reading included.
+/// Three things go in, and none of them costs tokens:
+///   1. the exact percentage, from Claude Code and Codex themselves
+///   2. the tokens behind it, from their logs on this PC and hive's own: used ÷ percent = the whole limit
+///   3. the lines those tokens produced, from the same logs: the price of a line for each agent
+/// (1) is exact, the rest is measured, so the result is an estimate that gets better the more you use them.
+namespace hive
+
+const DAY: u64 = 86400000
+/// units per line, until there's something measured
+const TYPICAL: f64 = 400.0
+
+/// One of an agent's limits. Times in ms since 1970.
+@derive(Copy)
+pub struct Window { percent: f64, reset: u64, mins: u64 }
+
+@derive(std.Json)
+pub struct Ev { t: u64 = 0, agent: str = "", id: str = "", units: f64 = 0.0, lines: u64 = 0, look: u64 = 0 }
+struct LogFile { path: str, size: u64, ev: Vec<Ev> }
+@derive(std.Json)
+pub struct Seen { agent: u64 = 0, mins: u64 = 0, reset: u64 = 0, percent: f64 = 0.0, cap: f64 = 0.0 }
+@derive(std.Json)
+pub struct Mem { seen: Vec<Seen> = Vec.new<Seen>() }
+
+/// What one agent has left. `left` is in UUC, or .None while there's nothing to measure it with.
+pub struct Left { left: Option<f64>, sure: bool, measured: bool, percent: f64, reset: u64, mins: u64, per_line: u64, windows: Vec<Window> }
+pub struct Uuc {
+    logs: Vec<LogFile> = Vec.new<LogFile>()
+    pub left: [Option<Left>; 2] = [.None, .None]
+    pub total: Option<f64> = .None
+    pub intern: u64 = 0
+    pub known: bool = false
+}
+
+fn stamp(s: str) -> u64 { if (try std.time.parse_rfc3339(s)) is .Ok(t) { if t.ns > 0 { (t.ns / 1000000).to_u64() } else { 0 } } else { 0 } }
+/// A time as a number (seconds or ms) or as text.
+fn when(v: std.json.Value, key: str) -> u64 {
+    let n = jnum(v, key)
+    if n > 1000000000000.0 { n.to_u64() } else if n > 0.0 { (n * 1000.0).to_u64() } else { stamp(jstr(v, key)) }
+}
+fn rows(s: str) -> u64 { if s.trim().is_empty() { 0 } else { s.trim_end().count("\n") + 1 } }
+
+/// Lines added by a Codex patch, in whatever escaping the log has it.
+pub fn patch_lines(t: str) -> u64 {
+    let n: u64 = 0
+    let on = false
+    for l in t.replace("\\\\n", "\n").replace("\\n", "\n").split("\n") {
+        if l.contains("*** Begin Patch") { on = true } else if l.contains("*** End Patch") { on = false } else if on && l.starts_with("+") && l.len() > 1 { n += 1 }
+    }
+    n
+}
+
+/// One log of Claude Code. A message is spread over several lines, each with the same usage.
+pub fn read_claude(text: str) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let at = Map.new<str, u64>()
+    for l in text.lines_views() {
+        if !l.contains("\"assistant\"") || !l.contains("\"usage\"") { continue }
+        let .Some(o) = parse_json(l) else { continue }
+        let m = jsub(o, "message")
+        let u = jsub(m, "usage")
+        let model = jstr(m, "model")
+        if jstr(o, "type") != "assistant" || !u.is_object() || model.contains("synthetic") { continue }
+        let id = jstr(m, "id")
+        let i = at.lookup(id).unwrap_or(out.len())
+        if i == out.len() { out.push(Ev { t: stamp(jstr(o, "timestamp")), agent: "claude", id: id.clone() }); at.insert(id, i) }
+        out[i].units = std.num.max(out[i].units, units(jnum(u, "input_tokens"), jnum(u, "cache_creation_input_tokens"), jnum(u, "cache_read_input_tokens"), jnum(u, "output_tokens"), model))
+        for c in jlist(m, "content") {
+            if jstr(c, "type") != "tool_use" { continue }
+            let x = jsub(c, "input")
+            match jstr(c, "name") {
+                "Write" => { out[i].lines += rows(jstr(x, "content")) }
+                "Edit" => { out[i].lines += rows(jstr(x, "new_string")) }
+                "MultiEdit" => { for e in jlist(x, "edits") { out[i].lines += rows(jstr(e, "new_string")) } }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+/// One log of Codex.
+pub fn read_codex(text: str) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let model = ""
+    let lines: u64 = 0
+    let before = ""
+    for l in text.lines_views() {
+        if l.contains("\"turn_context\"") { if parse_json(l) is .Some(o) { let m = jstr(jsub(o, "payload"), "model"); if !m.is_empty() { model = m } }; continue }
+        if l.contains("*** Begin Patch") && l.contains("\"response_item\"") {
+            if parse_json(l) is .Some(o) {
+                let p = jsub(o, "payload")
+                let k = jstr(p, "type")
+                if k.contains("call") && !k.contains("output") { let a = jstr(p, "arguments"); lines += patch_lines(if !a.is_empty() { a } else { let i = jstr(p, "input"); if !i.is_empty() { i } else { jsub(p, "action").encode() } }) }
+            }
+            continue
+        }
+        if !l.contains("\"token_count\"") { continue }
+        let .Some(o) = parse_json(l) else { continue }
+        let info = jsub(jsub(o, "payload"), "info")
+        let u = jsub(info, "last_token_usage")
+        if !u.is_object() { continue }
+        let all = jsub(info, "total_token_usage").encode() // the same count is sometimes logged twice
+        if all == before { continue }
+        before = all
+        out.push(Ev { t: stamp(jstr(o, "timestamp")), agent: "codex", units: units(jnum(u, "input_tokens") - jnum(u, "cached_input_tokens"), 0.0, jnum(u, "cached_input_tokens"), jnum(u, "output_tokens"), model), lines })
+        lines = 0
+    }
+    out
+}
+
+/// Notes what hive itself used or got written.
+pub fn note(e: Env, who: u64, used: f64, lines: u64, look: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !e.fake.is_empty() || used <= 0.0 && lines == 0 { return }
+    let _ = try std.sys.Fs.make_dir_all(e.conf)
+    append(join(e.conf, "ledger.jsonl"), "${std.json.encode(Ev { t: ms(), agent: name_of(who), units: used, lines, look: if look { 1 } else { 0 } })}\n")
+}
+
+fn Uuc.walk(mut u: Uuc, dir: str, who: u64, since: u64, depth: u64, mut left: u64, mut out: Vec<Ev>) needs { std.sys.Fs } {
+    for d in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
+        let p = join(dir, d.name)
+        if d.kind is .Dir { if depth < 6 { u.walk(p, who, since, depth + 1, mut left, mut out) }; continue }
+        if !d.name.ends_with(".jsonl") { continue }
+        let s = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => continue }
+        if (s.modified.ns / 1000000).to_u64() < since { continue }
+        let i = u.logs.find_index { f => f.path == p } ?? u.logs.len()
+        if i == u.logs.len() || u.logs[i].size != s.len { // read once, and again only when it has grown
+            if s.len > left { continue }
+            left -= s.len
+            let ev = if who == CLAUDE { read_claude(read(p)) } else { read_codex(read(p)) }
+            if i == u.logs.len() { u.logs.push(LogFile { path: p, size: s.len, ev }) } else { u.logs[i].size = s.len; u.logs[i].ev = ev }
+        }
+        for x in u.logs[i].ev { out.push(x.clone()) }
+    }
+}
+
+/// Works it all out again from the percentages the agents gave.
+pub fn Uuc.refresh(mut u: Uuc, e: Env, c: Cfg, given: [Vec<Window>; 2]) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let now = ms()
+    let since = now - 8 * DAY
+    let all: Vec<Ev> = []
+    if e.fake.is_empty() {
+        let left: u64 = 400000000
+        u.walk(join(std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? join(e.home, ".claude"), "projects"), CLAUDE, since, 0, mut left, mut all)
+        u.walk(join(std.sys.Env.var("CODEX_HOME") ?? join(e.home, ".codex"), "sessions"), CODEX, since, 0, mut left, mut all)
+    } else {
+        all.push(Ev { t: now - 60000, agent: "claude", units: 480000.0, lines: 1200 })
+        all.push(Ev { t: now - 60000, agent: "codex", units: 200000.0, lines: 1200 })
+    }
+    for l in read(join(e.conf, "ledger.jsonl")).lines() { if (try std.json.decode<Ev>(l)) is .Ok(x) { all.push(x.clone()) } }
+    all.retain { x => x.t >= since }
+    let store = join(e.conf, if e.fake.is_empty() { "uuc.json" } else { "uuc-test.json" })
+    let mem = std.json.decode<Mem>(read(store)) catch { std.json.Bad { .. } => Mem {} }
+    u.total = .None
+    u.intern = 0
+    for x in all { if x.agent == "opencode" { u.intern += x.lines } }
+    for who in 0..2u64 {
+        u.left[who] = .None
+        if !c.agent(who).on || given[who].is_empty() { continue }
+        let seen_ids = Set.new<str>() // resumed chats repeat old messages
+        let mine: Vec<Ev> = []
+        for x in all { if x.agent == name_of(who) && (x.id.is_empty() || seen_ids.insert(x.id.clone())) { mine.push(x.clone()) } }
+        let lines: u64 = 0
+        let used: f64 = 0.0
+        for x in mine { lines += x.lines; if x.look == 0 { used += x.units } }
+        let each = if lines >= 200 && used > 0.0 { lines.to_f64() / used } else { 1.0 / TYPICAL }
+        let best: f64 = 0.0 - 1.0
+        let sure = lines >= 500
+        let limit = given[who][0]
+        for w in given[who] { if w.percent > limit.percent { limit = w } }
+        for w in given[who] {
+            if w.reset > now && w.mins > 0 && w.percent >= 3.0 { // the whole limit = what was used in this window ÷ how much of it that is
+                let from = w.reset - w.mins * 60000
+                let spent: f64 = 0.0
+                for x in mine { if x.t >= from { spent += x.units } }
+                if spent > 2000.0 {
+                    let s = Seen { agent: who, mins: w.mins, reset: w.reset, percent: w.percent, cap: spent / (w.percent / 100.0) }
+                    let same = mem.seen.find_index({ y => y.agent == who && y.mins == w.mins && y.reset < w.reset + 300000 && w.reset < y.reset + 300000 })
+                    if same is .Some(i) { mem.seen[i] = s } else { mem.seen.push(s) }
+                }
+            }
+            let had = mem.seen.filter { y => y.agent == who && y.mins == w.mins }
+            if had.is_empty() { continue }
+            had.sort_by { a, b => if a.cap < b.cap { Ordering.Less } else if a.cap > b.cap { Ordering.Greater } else { Ordering.Equal } }
+            // use hive can't see (claude.ai, another PC) only ever makes the limit look smaller, so lean to the upper end
+            let weight: f64 = 0.0
+            for y in had { weight += y.percent }
+            let sum: f64 = 0.0
+            let cap = had[had.len() - 1].cap
+            for y in had { sum += y.percent; if sum >= weight * 0.7 { cap = y.cap; break } }
+            let l = std.num.max(100.0 - w.percent, 0.0) / 100.0 * cap * each
+            if weight < 10.0 { sure = false }
+            if best < 0.0 || l < best { best = l; limit = w }
+        }
+        let left: Option<f64> = if best < 0.0 { .None } else { .Some(best) }
+        if best >= 0.0 { u.total = .Some(u.total.unwrap_or(0.0) + best) }
+        u.left[who] = .Some(Left { left, sure: sure && best >= 0.0, measured: lines >= 200, percent: 100.0 - limit.percent, reset: limit.reset, mins: limit.mins, per_line: (1.0 / each + 0.5).to_u64(), windows: given[who].clone() })
+    }
+    while mem.seen.len() > 120 { let _ = try mem.seen.remove(0) }
+    let _ = write(store, std.json.encode(mem))
+    u.known = true
+}
+
+fn mins_name(m: u64) -> str { if m >= 9000 { "weekly limit" } else if m >= 1440 { "${m / 1440}-day limit" } else if m > 0 { "${(m + 30) / 60}-hour limit" } else { "limit" } }
+pub fn round(f: f64) -> u64 { (std.num.max(f, 0.0) + 0.5).to_u64() }
+/// "about 30,000 UUC (70% of the 5-hour limit left, resets in 2h 10m)"
+pub fn Uuc.say(u: Uuc, who: u64, now: u64) -> str {
+    if who == INTERN { return "unlimited" }
+    let .Some(x) = u.left[who] else { return "unknown" }
+    let amount = if x.left is .Some(l) { "about ${big(l)} UUC" } else { "still measuring" }
+    let reset = if x.reset > now { ", resets in ${ago(x.reset - now)}" } else { "" }
+    "$amount (${round(x.percent)}% of the ${mins_name(x.mins)} left$reset)"
+}
+/// What every agent is told before a job.
+pub fn Uuc.brief(u: Uuc, c: Cfg, now: u64) -> str {
+    if !u.known { return "" }
+    let s = "## Work left (UUC)\n1 UUC = about one finished line of code, thinking and reading included, so these can be compared:\n"
+    for n in 0..3u64 { if c.agent(n).on { s.push("- ${label(n)}: ${u.say(n, now)}\n") } }
+    if u.total is .Some(t) { s.push("Together about ${big(t)} UUC, plus the intern, who never runs out.\n") }
+    s.push("Plan with this: whatever the intern can do goes to him. Never do worse or skip work because of it.")
+    s
+}
+pub fn fill(s: str, w: u64) -> str { let o = s.clone(); while o.str_width() < w { o.push(" ") }; o }
+pub fn Uuc.table(u: Uuc, c: Cfg) -> Vec<str> {
+    if !u.known { return ["Nothing measured yet."] }
+    let out: Vec<str> = []
+    for n in 0..3u64 {
+        if !c.agent(n).on { continue }
+        if n == INTERN { out.push("${fill("Intern", 10)}${fill("∞ UUC", 20)}${fill("free", 34)}${if u.intern > 0 { "has written ${big(u.intern.to_f64())} lines" } else { "" }}"); continue }
+        let .Some(x) = u.left[n] else { out.push("${fill(label(n), 10)}${fill("unknown", 20)}not signed in, or an API key"); continue }
+        let parts: Vec<str> = []
+        for w in x.windows { parts.push("${round(100.0 - w.percent)}% of ${if w.mins >= 9000 { "week" } else { "${(w.mins + 30) / 60}h" }}") }
+        let amount = if x.left is .Some(l) { "${if x.sure { "" } else { "~" }}${big(l)} UUC" } else { "measuring…" }
+        let price_ = if x.left.is_none() { "needs at least 3% used to compare" } else { "${if x.measured { "" } else { "typical " }}${kilo(x.per_line)} per line${if x.sure { "" } else { " · rough" }}" }
+        out.push("${fill(label(n), 10)}${fill(amount, 20)}${fill("${std.text.join(parts, " · ")} left", 34)}$price_")
+    }
+    if u.total is .Some(t) { out.push("${fill("Total", 10)}${fill("${big(t)} UUC", 20)}plus the intern") }
+    out.push("1 UUC = one finished line of code. The percentages are exact; UUC is worked out from your own logs and gets better with use.")
+    out
+}
+
+/// How to ask an agent for its usage: arguments, and what to say to it. Costs no tokens.
+pub fn usage_ask(who: u64) -> (Vec<str>, str) {
+    if who == CLAUDE {
+        return (["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config", "--no-chrome"],
+            "{\"type\":\"control_request\",\"request_id\":\"i\",\"request\":{\"subtype\":\"initialize\"}}\n{\"type\":\"control_request\",\"request_id\":\"u\",\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n")
+    }
+    (["app-server"], "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"hive\",\"title\":\"hive\",\"version\":\"$VERSION\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n{\"id\":3,\"method\":\"model/list\",\"params\":{}}\n")
+}
+/// The usage in one line of the answer, or .None when this line isn't it.
+pub fn usage_in(who: u64, l: str) -> Option<Vec<Window>> {
+    let v = parse_json(l)?
+    let out: Vec<Window> = []
+    if who == CLAUDE {
+        let r = jsub(v, "response")
+        if jstr(r, "request_id") != "u" { return .None }
+        let lim = jsub(jsub(r, "response"), "rate_limits")
+        for k in ["five_hour", "seven_day"] {
+            let w = jsub(lim, k)
+            if w.get_view("utilization").is_none() || jsub(w, "utilization").is_null() { continue }
+            let p = if jnum(w, "utilization_precise") > 0.0 { jnum(w, "utilization_precise") } else { jnum(w, "utilization") }
+            out.push(Window { percent: p, reset: when(w, "resets_at"), mins: if k == "five_hour" { 300 } else { 10080 } })
+        }
+        return .Some(out)
+    }
+    if jnum(v, "id") != 2.0 { return .None }
+    let lim = jsub(jsub(v, "result"), "rateLimits")
+    for k in ["primary", "secondary"] {
+        let w = jsub(lim, k)
+        if w.is_object() { out.push(Window { percent: jnum(w, "usedPercent"), reset: when(w, "resetsAt"), mins: jnum(w, "windowDurationMins").to_u64() }) }
+    }
+    .Some(out)
+}
+/// Codex models to try, a middle one first: most basic plans don't have, or quickly run out of, the flagship.
+pub fn models_in(l: str) -> Option<Vec<str>> {
+    let v = parse_json(l)?
+    if jnum(v, "id") != 3.0 { return .None }
+    let every = ""
+    let cheap = ""
+    for m in jlist(jsub(v, "result"), "data") {
+        let d = std.text.ascii_lower_str(jstr(m, "description"))
+        if jbool(m, "hidden") || jbool(m, "isDefault") || has_any(d, ["legacy", "previous"]) { continue }
+        if every.is_empty() && has_any(d, ["go-to", "everyday"]) { every = jstr(m, "id") }
+        if cheap.is_empty() && has_any(d, ["affordable", "fast"]) { cheap = jstr(m, "id") }
+    }
+    let out: Vec<str> = []
+    if !every.is_empty() { out.push(every.clone()) }
+    if !cheap.is_empty() && cheap != every { out.push(cheap) }
+    out.push("")
+    .Some(out)
+}

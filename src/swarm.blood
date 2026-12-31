@@ -1,0 +1,360 @@
+/// Speed: from three interns side by side to a swarm.
+///
+/// Every worker gets his own copy of the project, so nobody trips over anybody. When a piece is finished, hive merges it
+/// as one saved step. The check runs once everything is in. If it breaks, hive finds the piece that did it by trying the
+/// saved steps, halving what's left each time, and only that piece is fixed or done again.
+namespace hive
+
+linear struct Worker { run: Run, at: u64, lent: Copy }
+
+/// Seats for Claude, Codex and the intern at this speed, without anyone who's out.
+pub fn App.crew(mut a: App) -> [u64; 3] needs { World } {
+    let c = a.lv().crew
+    let out: [u64; 3] = [0, 0, 0]
+    for w in 0..3u64 { if a.usable(w) { out[w] = c[w] } }
+    if out[0] + out[1] + out[2] > 0 { return out }
+    let spare: [u64; 3] = [2, 1, 2]
+    for w in 0..3u64 { if a.usable(w) { out[w] = spare[w] } }
+    out
+}
+fn App.eyes(mut a: App) -> [u64; 3] needs { World } {
+    let k = (a.lv().eyes + 1) / 2
+    let c = a.usable(CLAUDE)
+    let x = a.usable(CODEX)
+    if !c && !x { return [0, 0, 3] }
+    [if c { k } else { 0 }, if x { k } else { 0 }, 0]
+}
+fn settled(p: Vec<Piece>, i: u64) -> bool {
+    if p[i].st != .Done && p[i].st != .Failed { return false }
+    for k in 0..p.len() { if p[k].of == p[i].id && !settled(p, k) { return false } }
+    true
+}
+
+/// Runs all the pieces, as many at once as there are seats. Gives them back with how each one went.
+fn App.pool(mut a: App, move work: Vec<Piece>, label: str) -> Vec<Piece> needs { World } fails { Halt, Trouble } {
+    let looking = true
+    for i in 0..work.len() { work[i].id = i + 1; if work[i].kind != "look" && work[i].kind != "hunt" { looking = false } }
+    if !looking && a.n.steps.is_empty() { a.n.from = a.snap().take("before the swarm")? }
+    a.sw = Swarm { p: move work, label: label.clone(), start: ms(), live: true }
+    let live = Vec.new_linear<Worker>()
+    let bad = ""
+    let waits: u64 = 0
+    let calm: u64 = 0
+    while !a.stop && !a.quit && bad.is_empty() {
+        let busy: [u64; 3] = [0, 0, 0]
+        for p in a.sw.p { if p.st == .Work { busy[p.who] += 1 } }
+        let open: u64 = 0
+        let i: u64 = 0
+        while i < a.sw.p.len() && !a.stop && !a.quit {
+            let at = i
+            i += 1
+            if a.sw.p[at].st != .Wait { continue }
+            open += 1
+            if ms() < calm || !a.ready(at) { continue }
+            let .Some(who) = a.seat(at, busy) else { continue }
+            if !a.room(who) || !a.usable(who) { continue }
+            match move (try a.hire(at, who)) {
+                .Ok(w) => {
+                    a.sw.p[at].st = .Work
+                    a.sw.p[at].who = who
+                    busy[who] += 1
+                    a.sw.peak = std.num.max(a.sw.peak, busy[0] + busy[1] + busy[2])
+                    a.n.peak = std.num.max(a.n.peak, a.sw.peak)
+                    let t = "#${a.sw.p[at].id} ${a.sw.p[at].title}"
+                    a.out(who, t, .Job)
+                    a.show(who)
+                    live.push_linear(move w)
+                    a.tick(0)
+                }
+                .Err(e) => { bad = e.why.clone() }
+            }
+            if !bad.is_empty() { break }
+        }
+        if live.is_empty_linear() && bad.is_empty() && !a.stop && !a.quit {
+            if open == 0 { break }
+            let c = a.crew()
+            let some = c[0] + c[1] + c[2] > 0
+            let freed = false
+            if some { // tasks that wait for each other, or that everybody failed once: let them go
+                for k in 0..a.sw.p.len() { if a.sw.p[k].st == .Wait { if !a.sw.p[k].needs.is_empty() && a.stuck() { a.sw.p[k].needs = []; freed = true }; for w in 0..3u64 { if a.sw.p[k].no[w] { a.sw.p[k].no[w] = false; freed = true } } } }
+            } else {
+                let soon: u64 = 0
+                for w in 0..3u64 { let u = a.bench[w].until; if !a.bench[w].why.is_empty() && u > 0 && (soon == 0 || u < soon) { soon = u } }
+                waits += 1
+                if soon == 0 || waits > 60 {
+                    a.s.mode = "paused"
+                    a.s.note = a.no_agents()
+                    let t = a.s.note.clone()
+                    a.say(HUB, t)
+                    a.ui.bell = true
+                    break
+                }
+                a.act[HUB] = "waiting for a free agent"
+                let end = std.num.min(ms() + 600000, soon + 100)
+                while ms() < end && !a.stop && !a.quit { a.tick(50) }
+                a.act[HUB] = ""
+            }
+            if !freed { a.tick(50) }
+        }
+        let k: u64 = 0
+        while k < live.len_linear() && bad.is_empty() {
+            let acts: Vec<str> = []
+            let over = live[k].run.poll(mut acts)
+            let at = live[k].at
+            let who = a.sw.p[at].who
+            let id = a.sw.p[at].id
+            for t in acts { a.out(who, "#$id $t") }
+            if !over { k += 1; continue }
+            if (try live.swap_remove(k)) is .Ok(w) {
+                a.finished(move w) catch { Trouble { why } => { bad = why } }
+                a.show(who)
+                a.keep()
+            }
+        }
+        a.tick(25)
+    }
+    // stopped, or something went wrong: nobody stays behind
+    let halt = a.stop || a.quit || a.s.mode == "paused"
+    std.Vec.drain_with(move live) { move w => {
+        let Worker { run, at, lent } = move w
+        let _ = run.finish(true, false)
+        if !lent.dir.is_empty() { a.snap().drop(mut lent) }
+        let who = a.sw.p[at].who
+        a.out(who, "#${a.sw.p[at].id} stopped", .Bad)
+        a.sw.p[at].st = .Wait
+    } }
+    for w in 0..3u64 { a.act[w] = "" }
+    a.sw.live = false
+    a.save()
+    if !bad.is_empty() { fail Trouble { why: bad } }
+    if halt { fail Halt {} }
+    clone_all(a.sw.p)
+}
+fn clone_all(p: Vec<Piece>) -> Vec<Piece> { let out: Vec<Piece> = []; for x in p { out.push(x.clone()) }; out }
+/// Everyone still waiting waits for someone who's waiting too.
+fn App.stuck(a: App) -> bool {
+    for i in 0..a.sw.p.len() { if a.sw.p[i].st == .Wait { let free = true; for x in a.sw.p[i].needs { if x >= 1 && x <= a.sw.p.len() && !settled(a.sw.p, x - 1) { free = false } }; if free { return false } } }
+    true
+}
+fn App.show(mut a: App, who: u64) {
+    let k: u64 = 0
+    let t = ""
+    for p in a.sw.p { if p.st == .Work && p.who == who { k += 1; t = line(p.title, 60) } }
+    a.act[who] = if k > 1 { "$k working" } else { t }
+}
+/// A task counts as built once its piece and everything split off from it is merged, so a stop loses nothing.
+fn App.keep(mut a: App) needs { World } {
+    for i in 0..a.sw.p.len() { if a.sw.p[i].task is .Some(t) { if a.sw.p[i].of == 0 && a.sw.p[i].st == .Done && settled(a.sw.p, i) && t < a.n.tasks.len() { a.n.tasks[t].ok = true } } }
+    a.save()
+}
+fn App.ready(a: App, i: u64) -> bool {
+    let p = a.sw.p[i]
+    for x in p.needs { if x >= 1 && x <= a.sw.p.len() && !settled(a.sw.p, x - 1) { return false } }
+    if p.kind == "look" || p.kind == "hunt" || a.lv().share && !p.alone { return true }
+    for q in a.sw.p { if q.st == .Work && clash(p.files, q.files) { return false } }
+    true
+}
+/// The kind of worker with the most free seats, the free ones first.
+fn App.seat(mut a: App, i: u64, busy: [u64; 3]) -> Option<u64> needs { World } {
+    let c = if a.sw.p[i].kind == "look" { a.eyes() } else { a.crew() }
+    let best: Option<u64> = .None
+    let low: f64 = 1.0
+    for w in [INTERN, CLAUDE, CODEX] {
+        if c[w] == 0 || busy[w] >= c[w] || a.sw.p[i].no[w] { continue }
+        let full = busy[w].to_f64() / c[w].to_f64()
+        if full < low && (busy[0] + busy[1] + busy[2] == 0 || !a.env.fake.is_empty() || room_for(w)) { low = full; best = .Some(w) }
+    }
+    best
+}
+fn App.hire(mut a: App, i: u64, who: u64) -> Worker needs { World } fails { Trouble } {
+    let p = a.sw.p[i].clone()
+    let look = p.kind == "look" || p.kind == "hunt"
+    let lv = a.lv()
+    let lent = if look { Copy {} } else { a.id += 1; a.snap().lend(a.copies(), a.id)? }
+    let can = p.kind == "build" && p.depth < lv.split
+    let how = ""
+    if !look {
+        how.push("\n\nFiles: ${if p.files.is_empty() { "as the design says" } else { std.text.join(p.files, ", ") }}. Change nothing else: others are changing other parts right now, and what they write may be missing or empty in your copy. Trust the design for what it will do. Don't install packages and don't run the whole check, the hub does that once everyone's work is together. Quick tests of your own part are fine.")
+        how.push(if can { "\n\nOnly if this is really too big for one sitting: change nothing, answer with status \"split\" and 2 to 6 parts that can be done at the same time without touching the same lines, each with exact instructions. They go to helpers. Otherwise parts stays empty." } else { " parts stays empty." })
+        if !p.again.is_empty() { how.push("\n\n${p.again}") }
+    }
+    let model = if who == CLAUDE { if lv.tiny { "haiku" } else { "" } } else if who == CODEX { let m = a.codex_model(); if lv.tiny && a.cfg.agents.codex.model == "auto" && a.models.len() > 1 { a.models[1].clone() } else { m } } else { "" }
+    let effort = if lv.tiny { if who == CLAUDE { "none" } else { "low" } } else { "" }
+    let prompt = "${a.rules().replace(ONE_AT_A_TIME, MANY_AT_ONCE)}\n---\n${a.memory()}\n---\n# ${p.kind} #${p.id}: ${p.title}\n\n${p.body}$how\n"
+    let job = Job { prompt, schema: if look { S_REVIEW.clone() } else { S_PIECE.clone() }, look, model, effort, dir: if look { a.root.clone() } else { lent.dir.clone() }, hive: a.dir.clone(), log: join(join(a.dir, "logs"), "swarm.log") }
+    match move (try a.launch(who, job)) {
+        .Ok(run) => Worker { run: move run, at: i, lent }
+        .Err(e) => { if !lent.dir.is_empty() { a.snap().drop(mut lent) }; fail Trouble { why: "${label(who)} doesn't start: ${e.why}" } }
+    }
+}
+pub fn App.copies(a: App) -> str needs { World } { join(join(a.env.tmp, "hive"), "${slug(base_name(a.root))}-${std.sys.Process.pid()}") }
+
+/// A worker is done: merge his piece, split it up, or put it back in the line.
+fn App.finished(mut a: App, move w: Worker) needs { World } fails { Trouble } {
+    let Worker { run, at, lent } = move w
+    let who = a.sw.p[at].who
+    let r = run.finish(false, !a.env.fake.is_empty())
+    let look = a.sw.p[at].kind == "look" || a.sw.p[at].kind == "hunt"
+    note(a.env, who, r.cost, 0, look)
+    let out = try a.landed(at, who, r, mut lent)
+    if !lent.dir.is_empty() { a.snap().drop(mut lent) }
+    if move out is .Err(e) { fail e }
+}
+fn App.landed(mut a: App, at: u64, who: u64, r: Answer, mut lent: Copy) needs { World } fails { Trouble } {
+    let id = a.sw.p[at].id
+    let kind = a.sw.p[at].kind.clone()
+    let .Some(d) = r.data else {
+        a.out(who, "#$id ${r.error}", .Bad)
+        a.sw.p[at].st = .Wait
+        if a.wrong_model(who, r) || a.sit(who, r) { return }
+        a.sw.p[at].no[who] = true
+        a.sw.p[at].tries += 1
+        if a.sw.p[at].tries >= 3 { a.sw.p[at].st = .Failed; a.say(HUB, "#$id given up: ${r.error}") }
+        return
+    }
+    if !r.ok { a.out(who, "#$id ${r.error}", .Bad); a.sw.p[at].st = .Wait; if !a.sit(who, r) { a.sw.p[at].tries += 1; if a.sw.p[at].tries >= 3 { a.sw.p[at].st = .Failed } }; return }
+    if who == INTERN { a.hits = 0 }
+    let said_ = line(jstr(d, "summary"), 200)
+    if said_.is_empty() { said_ = "done" }
+    if kind == "look" || kind == "hunt" {
+        let f = if a.sw.p[at].files.is_empty() { "" } else { a.sw.p[at].files[0].clone() }
+        a.sw.p[at].issues = issues_in(d, f)
+        a.sw.p[at].st = .Done
+        let k = a.sw.p[at].issues.len()
+        a.out(who, if k > 0 { "#$id $k problem${s_of(k)}" } else { "#$id all good" }, .End)
+        return
+    }
+    if jstr(d, "status") == "split" && kind == "build" && a.sw.p[at].depth < a.lv().split {
+        let parts: Vec<Piece> = []
+        for x in jlist(d, "parts") {
+            let body = clip(jstr(x, "do"), 8000)
+            if body.is_empty() || parts.len() >= 6 { continue }
+            let t = line(jstr(x, "title"), 90)
+            parts.push(Piece { title: if t.is_empty() { line(body, 90) } else { t }, body, files: jstrs(x, "files", 30, 160), needs: a.sw.p[at].needs.clone(), of: id, depth: a.sw.p[at].depth + 1 })
+        }
+        let k = parts.len()
+        if k > 1 {
+            for x in move parts { x.id = a.sw.p.len() + 1; a.sw.p.push(x) }
+            a.sw.p[at].st = .Done
+            a.sw.p[at].split = k
+            a.out(who, "#$id split into $k", .End)
+            a.say(who, "#$id is too big, split into $k", HUB)
+            return
+        }
+    }
+    let title = "#$id ${line(a.sw.p[at].title, 80)}"
+    let step = a.snap().collect(mut lent, title)?
+    let .Some(sha) = step else {
+        if jstr(d, "status") == "failed" {
+            a.out(who, "#$id $said_", .Bad)
+            a.sw.p[at].no[who] = true
+            a.sw.p[at].tries += 1
+            a.sw.p[at].st = if a.sw.p[at].tries >= 3 { .Failed } else { .Wait }
+        } else { a.sw.p[at].st = .Done; a.out(who, "#$id $said_", .End) }
+        return
+    }
+    let now = a.snap().join(sha, title)?
+    let .Some(merged) = now else { // someone else changed the same lines in the meantime
+        if kind == "polish" { a.sw.p[at].st = .Done; a.out(who, "#$id someone else changed this too, dropped", .End); return }
+        a.out(who, "#$id someone else changed the same lines, once more", .Bad)
+        a.sw.p[at].alone = true
+        a.sw.p[at].tries += 1
+        a.sw.p[at].st = if a.sw.p[at].tries >= 4 { .Failed } else { .Wait }
+        a.sw.p[at].again = "You did this before, but someone else changed the same lines meanwhile. Your copy now has their work. Do yours again so both work. What you changed last time:\n${clip(a.snap().raw(["diff", "--no-color", "${lent.base}", "$sha"]).out, 6000)}"
+        return
+    }
+    a.n.steps.push(Step { sha: merged, title: a.sw.p[at].title.clone(), body: a.sw.p[at].body.clone() })
+    a.sw.p[at].st = .Done
+    if kind == "polish" { a.sw.p[at].bugs = 1 }
+    if kind == "build" { a.n.pieces += 1 }
+    note(a.env, who, 0.0, a.snap().lines(lent.base, sha), false)
+    a.out(who, "#$id $said_", .End)
+}
+
+/// The pool, then the check, then once more what had to be taken out. Gives the pieces and how many were redone.
+fn App.swarm(mut a: App, move work: Vec<Piece>, label: str) -> (Vec<Piece>, u64) needs { World } fails { Halt, Trouble } {
+    let p = a.pool(move work, label)?
+    let (again, lost) = a.settle_all()?
+    for i in 0..p.len() { if lost.contains(p[i].title) { p[i].st = .Failed } }
+    (p, again)
+}
+fn App.settle_all(mut a: App) -> (u64, Vec<str>) needs { World } fails { Halt, Trouble } {
+    let lost: Vec<str> = []
+    let k: u64 = 0
+    if !a.n.steps.is_empty() { a.n.redo = a.settle()?; if a.sw.label == "build" { a.n.pieces -= std.num.min(a.n.pieces, a.n.redo.len()) } }
+    a.n.steps = []
+    a.save()
+    while !a.n.redo.is_empty() {
+        let x = a.n.redo[0].clone()
+        k += 1
+        let hands = a.hands()
+        if !a.change(x.title, x.body, hands)?.ok { lost.push(x.title.clone()) }
+        let _ = try a.n.redo.remove(0)
+        a.save()
+    }
+    (k, lost)
+}
+/// Everything is merged: does it still work, and if not, whose piece was it? Gives what has to be done again.
+fn App.settle(mut a: App) -> Vec<Step> needs { World } fails { Halt, Trouble } {
+    let c = a.test()?
+    if c.none { return [] }
+    if c.ok { a.n.green = true; return [] }
+    let end = a.snap().take("all pieces together")?
+    let from = a.n.from.clone()
+    let total = a.n.steps.len()
+    let guilty: Option<u64> = .None
+    if a.n.green && total > 1 {
+        let lo: i64 = 0 - 1
+        let hi: i64 = total.to_i64() - 1
+        let runs: u64 = 0
+        a.s.restore = end.clone() // closed in the middle of this: go back here first
+        a.save()
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            a.hunt = "looking for the bad piece, ${hi - lo} left"
+            let sha = a.n.steps[mid.to_u64()].sha.clone()
+            a.snap().back(sha)?
+            runs += 1
+            let ok = try a.test()
+            match ok {
+                .Ok(t) => { if t.ok { lo = mid } else { hi = mid } }
+                .Err(_e) => { a.hunt = ""; a.snap().back(end)?; a.s.restore = ""; fail Halt {} }
+            }
+        }
+        a.hunt = ""
+        a.snap().back(end)?
+        a.s.restore = ""
+        a.save()
+        guilty = .Some(hi.to_u64())
+        a.say(HUB, "found it: \"${a.n.steps[hi.to_u64()].title}\" broke the check ($runs tries for $total pieces)")
+    } else if a.n.green { guilty = .Some(0) }
+    let about_ = "Look first at how the pieces fit together: names, signatures, imports. "
+    if guilty is .Some(g) {
+        let sha = a.n.steps[g].sha.clone()
+        about_ = "It broke with this piece: \"${a.n.steps[g].title}\". What that piece changed:\n${clip(a.snap().raw(["diff", "--no-color", "$sha^", "$sha"]).out, 8000)}\n\n"
+    }
+    let hands = a.hands()
+    for _ in 0..(if guilty.is_some() { 2u64 } else { 4u64 }) {
+        if c.ok { break }
+        if a.ask(hands, Ask { title: "fix the failing check", schema: S_DONE.clone(), body: "$total piece${s_of(total)} ${if total == 1 { "was" } else { "were" }} written at the same time and put together. \"${a.n.check}\" now fails. ${about_}Find the real cause and fix it. End of its output:\n\n${c.out}" })?.is_none() { break }
+        c = a.test()?
+    }
+    if c.ok { a.n.green = true; return [] }
+    let .Some(g) = guilty else {
+        a.n.open.push(Issue { problem: "the check \"${a.n.check}\" fails: ${line(tail(c.out, 400), 400)}" })
+        return []
+    }
+    // still broken: take that one piece out, keep everybody else's
+    let _ = a.snap().take("fixes that didn't work")?
+    a.snap().back(end)?
+    let _ = a.snap().take("back to all pieces")?
+    a.n.undone += 1
+    let bad = a.n.steps[g].clone()
+    if a.snap().without(bad.sha) {
+        if a.test()?.ok { a.say(HUB, "took out: ${bad.title}. The other ${total - 1} stay${if total == 2 { "s" } else { "" }}"); return [bad] }
+    }
+    a.snap().back(if g > 0 { a.n.steps[g - 1].sha.clone() } else { from })?
+    let _ = a.snap().take("the last one that worked")?
+    a.say(HUB, "back to the last version that works, doing ${total - g} piece${s_of(total - g)} again one by one")
+    a.n.steps.slice(g, total)
+}

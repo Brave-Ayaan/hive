@@ -1,0 +1,198 @@
+/// Running one agent once: how each program is started, and what its output means.
+namespace hive
+
+pub struct Job {
+    prompt: str
+    schema: str
+    /// only reading: may change nothing
+    look: bool = false
+    model: str = ""
+    effort: str = ""
+    /// where it works, and the project's .hive folder
+    dir: str
+    hive: str
+    log: str = ""
+}
+@derive(Copy, Eq, Show)
+pub enum Fault { None, Limit, Auth, Missing, Timeout, Stopped, Crash }
+pub struct Answer {
+    ok: bool
+    data: Option<std.json.Value> = .None
+    error: str = ""
+    fault: Fault = .None
+    tokens: u64 = 0
+    cost: f64 = 0.0
+}
+
+pub linear struct Run {
+    kid: Kid
+    who: u64
+    model: str
+    data: Option<std.json.Value> = .None
+    text: str = ""
+    error: str = ""
+    tokens: u64 = 0
+    cost: f64 = 0.0
+    last: str
+    schema_file: str
+    log: str
+    raw: str = ""
+    lines: Vec<str>
+}
+
+/// What a request costs in one common unit. Bigger models use a limit up faster; rough ratios.
+pub fn price(m: str) -> f64 {
+    if m.contains("haiku") { 0.2 } else if m.contains("sonnet") { 0.6 } else if has_any(m, ["fable", "mythos", "astra"]) { 2.0 } else if has_any(m, ["luna", "mini", "nano"]) { 0.3 } else { 1.0 }
+}
+pub fn units(fresh: f64, written: f64, cached: f64, out: f64, model: str) -> f64 { (fresh + 1.25 * written + 0.1 * cached + 5.0 * out) * price(model) }
+
+const FREE_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
+/// What the intern may never do while nobody is watching. A list of rules, not a wall.
+const DENIED: [str; 17] = ["git push*", "git reset --hard*", "*npm publish*", "*cargo publish*", "*install -g*", "*i -g *", "winget *", "scoop *", "choco *", "shutdown*", "format *", "diskpart*", "reg *", "setx *", "schtasks*", "sc *", "net user*"]
+pub fn intern_config(look: bool, port: u64, pass: str, model: str) -> str {
+    let bash = "\"*\":\"allow\""
+    for p in DENIED { bash.push(",${std.json.encode(p)}:\"deny\"") }
+    let edit = if look { "deny" } else { "allow" }
+    let c = "{\"autoupdate\":false,\"share\":\"disabled\",\"permission\":{\"edit\":\"$edit\",\"bash\":{$bash},\"webfetch\":\"allow\",\"external_directory\":\"deny\",\"doom_loop\":\"deny\",\"task\":\"deny\",\"question\":\"deny\"}"
+    if port > 0 {
+        let m = std.json.encode(model)
+        c.push(",\"provider\":{\"hivefree\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"NVIDIA\",\"options\":{\"baseURL\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"$pass\"},\"models\":{$m:{\"name\":$m,\"limit\":{\"context\":256000,\"output\":32000}}}}}")
+    }
+    c.push("}")
+    c
+}
+pub fn free_model(c: Cfg) -> str { if c.nvidia.model == "auto" || c.nvidia.model.is_empty() { FREE_MODEL.clone() } else { c.nvidia.model.clone() } }
+
+/// `port` is the gate's, or 0 when the intern uses a model of his own.
+pub fn Run.start(e: Env, c: Cfg, who: u64, job: Job, port: u64, pass: str, id: u64) -> Run needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let p = program(e, c, who) ?? fail Trouble { why: "not found" }
+    let a = c.agent(who)
+    let tmp = join(job.hive, "tmp")
+    let _ = try std.sys.Fs.make_dir_all(tmp)
+    let last = join(tmp, "${name_of(who)}-$id.txt")
+    let schema_file = join(tmp, "${name_of(who)}-$id.schema.json")
+    let prompt = job.prompt.clone()
+    let extra: Vec<str> = []
+    let args: Vec<str> = []
+    let model = if job.model.is_empty() { a.model.clone() } else { job.model.clone() }
+    if who == CLAUDE {
+        let tools = if job.look { "Read,Glob,Grep" } else { "Read,Glob,Grep,Edit,Write,Bash,PowerShell,WebFetch,WebSearch" } // fewer tools, fewer tokens
+        let mode = if job.look { "dontAsk" } else { a.mode.clone() }
+        args = ["-p", "--output-format", "stream-json", "--verbose", "--json-schema", "${job.schema}", "--permission-mode", mode, "--permission-prompts", "none", "--no-session-persistence", "--strict-mcp-config", "--no-chrome", "--tools", tools]
+        if !model.is_empty() { args.push("--model"); args.push(model.clone()) }
+        let effort = if job.effort.is_empty() { a.effort.clone() } else { job.effort.clone() }
+        if effort != "none" && !effort.is_empty() { args.push("--effort"); args.push(effort) }
+    } else if who == CODEX {
+        if model == "auto" { model = "" }
+        let _ = write(schema_file, job.schema)
+        let box = if job.look { "read-only" } else { a.mode.clone() }
+        // it can't ask, so what the sandbox blocks stays blocked
+        args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", box, "-C", "${job.dir}", "--output-schema", "$schema_file", "-o", "$last", "--color", "never", "-c", "approval_policy=never", "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"]
+        if !model.is_empty() { args.push("-m"); args.push(model.clone()) }
+        let effort = if job.effort.is_empty() { a.effort.clone() } else { job.effort.clone() }
+        if effort != "none" && !effort.is_empty() { args.push("-c"); args.push("model_reasoning_effort=$effort") }
+        args.push("-")
+    } else {
+        args = ["run", "--format", "json", "--dir", "${job.dir}"]
+        if job.look { args.push("--agent"); args.push("plan") }
+        let free = free_model(c)
+        if port > 0 { args.push("-m"); args.push("hivefree/$free") } else if !a.model.is_empty() { args.push("-m"); args.push(a.model.clone()) }
+        args.push("Do the task below. Your final message must be only the JSON object it describes.")
+        prompt.push("\n\nThe JSON must match this schema exactly:\n${job.schema}\n")
+        extra.push("OPENCODE_CONFIG_CONTENT=${intern_config(job.look, port, pass, free)}")
+    }
+    let limit = (c.timeoutMin * 60000.0).to_u64()
+    let kid = Kid.start(command(e, p, args, job.dir, extra), prompt, limit, false, join(job.hive, "agents.txt")) catch { std.sys.IoError { kind, path } => fail Trouble { why: "${line(path, 80)}: ${kind.message()}" } }
+    Run { kid: move kid, who, model, last, schema_file, log: job.log.clone(), lines: [] }
+}
+
+/// "editing app.js": what a tool call amounts to.
+pub fn doing(tool: str, what: str) -> str {
+    let t = std.text.ascii_lower_str(tool)
+    let w = line(what, 120)
+    if has_any(t, ["edit", "write", "patch"]) { return "editing ${base_name(w)}" }
+    if has_any(t, ["read", "glob", "grep", "list", "search", "find"]) { return "reading ${if has_any(w, ["/", "\\"]) { base_name(w) } else { w }}" }
+    if has_any(t, ["bash", "shell", "command", "powershell"]) { "running $w" } else { "$t $w".trim() }
+}
+fn first_of(v: std.json.Value, keys: [str]) -> str {
+    for k in keys { let s = jstr(v, k); if !s.is_empty() { return s } }
+    ""
+}
+
+fn Run.hear(mut r: Run, l: str, mut acts: Vec<str>) {
+    let .Some(v) = parse_json(l) else { return }
+    let kind = jstr(v, "type")
+    if r.who == CLAUDE {
+        if kind == "assistant" {
+            for c in jlist(jsub(v, "message"), "content") {
+                if jstr(c, "type") == "tool_use" && jstr(c, "name") != "StructuredOutput" { acts.push(doing(jstr(c, "name"), first_of(jsub(c, "input"), ["file_path", "command", "pattern", "description"]))) }
+            }
+        } else if kind == "result" {
+            let u = jsub(v, "usage")
+            r.tokens = (jnum(u, "input_tokens") + jnum(u, "cache_creation_input_tokens") + jnum(u, "output_tokens")).to_u64()
+            let each = jsub(v, "modelUsage") // helpers can run on another model
+            r.cost = 0.0
+            for k in keys_of(each) { let x = jsub(each, k); r.cost += units(jnum(x, "inputTokens"), jnum(x, "cacheCreationInputTokens"), jnum(x, "cacheReadInputTokens"), jnum(x, "outputTokens"), k) }
+            if r.cost == 0.0 { r.cost = units(jnum(u, "input_tokens"), jnum(u, "cache_creation_input_tokens"), jnum(u, "cache_read_input_tokens"), jnum(u, "output_tokens"), r.model) }
+            let d = jsub(v, "structured_output")
+            if d.is_object() { r.data = .Some(d) }
+            r.text = jstr(v, "result")
+            let sub = jstr(v, "subtype")
+            if jbool(v, "is_error") || !sub.is_empty() && sub != "success" { r.error = if !r.text.is_empty() { r.text.clone() } else { "${std.text.join(jstrs(v, "errors", 5, 300), " ")} $sub".trim() } }
+        }
+    } else if r.who == CODEX {
+        let it = jsub(v, "item")
+        let ik = jstr(it, "type")
+        if kind == "item.started" && ik == "command_execution" { acts.push(doing("bash", jstr(it, "command"))) }
+        if kind == "item.completed" && ik == "file_change" { let ch = jlist(it, "changes"); if !ch.is_empty() { acts.push(doing("edit", jstr(ch[0], "path"))) } }
+        if kind == "item.completed" && ik == "agent_message" { r.text = jstr(it, "text") }
+        if kind == "turn.completed" {
+            let u = jsub(v, "usage")
+            let fresh = std.num.max(jnum(u, "input_tokens") - jnum(u, "cached_input_tokens"), 0.0)
+            r.tokens += (fresh + jnum(u, "output_tokens")).to_u64()
+            r.cost += units(fresh, 0.0, jnum(u, "cached_input_tokens"), jnum(u, "output_tokens"), r.model)
+            r.error = ""
+        }
+        if kind == "turn.failed" { let m = jstr(jsub(v, "error"), "message"); r.error = if m.is_empty() { "the turn failed" } else { m } }
+        if kind == "error" { let m = jstr(v, "message"); if !m.is_empty() { r.error = m } }
+    } else {
+        let part = jsub(v, "part")
+        if kind == "text" { let t = jstr(part, "text"); if !t.is_empty() { r.text = t } }
+        if kind == "tool_use" { acts.push(doing(jstr(part, "tool"), first_of(jsub(jsub(part, "state"), "input"), ["filePath", "command", "pattern"]))) }
+        if kind == "step_finish" { let t = jsub(part, "tokens"); r.tokens += (jnum(t, "input") + jnum(t, "output") + jnum(t, "reasoning")).to_u64() }
+        if kind == "error" { let x = jsub(v, "error"); let m = first_of(jsub(x, "data"), ["message"]); r.error = if !m.is_empty() { m } else { let k = first_of(x, ["message", "name"]); if k.is_empty() { "error" } else { k } } }
+    }
+}
+/// Takes what has arrived; `acts` gets a line for everything it did. True once it's over.
+pub fn Run.poll(mut r: Run, mut acts: Vec<str>) -> bool needs { std.sys.Clock } {
+    let got: Vec<str> = []
+    let over = r.kid.poll(mut got)
+    for l in got { if r.raw.len() < 200000 { r.raw.push(l); r.raw.push("\n") }; r.hear(l, mut acts) }
+    over
+}
+/// Ends it (however far it got) and says how it went.
+pub fn Run.finish(move r: Run, stopped: bool, fake: bool) -> Answer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let code = r.kid.code()
+    let why = r.kid.why.clone()
+    let err = r.kid.errors()
+    let Run { kid, who, data, text, error, tokens, cost, last, schema_file, log, raw, .. } = move r
+    kid.end()
+    if who == CODEX { let t = read(last); if !t.is_empty() { text = t }; remove(last); remove(schema_file) }
+    if !log.is_empty() { append(log, "\n── ${name_of(who)} exit $code $why\n${clean(raw)}\n${tail(err, 4000)}\n") }
+    if data.is_none() { data = find_json(text) }
+    if stopped { return Answer { ok: false, fault: .Stopped, error: "stopped", tokens, cost } }
+    if why == "timeout" { return Answer { ok: false, fault: .Timeout, error: "took too long", tokens, cost } }
+    if code == 0 && error.is_empty() && data.is_some() { return Answer { ok: true, data, tokens, cost } }
+    let msg = if !error.is_empty() { error } else if !err.is_empty() { tail(err, 300) } else if code == 0 && !text.is_empty() { "answered without the JSON" } else { "ended with code $code and no answer" }
+    let fault: Fault = if says_limit(msg) { .Limit } else if says_auth(msg) { .Auth } else { .Crash }
+    Answer { ok: false, fault, error: line(msg, 300), tokens, cost }
+}
+
+test "the intern's settings hold no key and deny what they should" {
+    let c = intern_config(true, 4242, "pass", "m/x")
+    let v = parse_json(c) ?? std.json.Value.Null
+    let p = jsub(v, "permission")
+    assert jstr(p, "edit") == "deny" && jstr(p, "external_directory") == "deny"
+    assert jstr(jsub(p, "bash"), "git push*") == "deny" && jstr(jsub(p, "bash"), "*") == "allow"
+    assert c.contains("http://127.0.0.1:4242/v1")
+}

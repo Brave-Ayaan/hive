@@ -1,0 +1,188 @@
+/// Settings (~/.config/hive/config.json) and the fixed facts about the agents.
+namespace hive
+
+pub const VERSION: str = "4.0.0"
+pub const CLAUDE: u64 = 0
+pub const CODEX: u64 = 1
+pub const INTERN: u64 = 2
+pub const HUB: u64 = 3
+
+pub fn name_of(n: u64) -> str { match n { 0 => "claude", 1 => "codex", 2 => "opencode", _ => "hive" } }
+pub fn label(n: u64) -> str { match n { 0 => "Claude", 1 => "Codex", 2 => "Intern", 3 => "hive", _ => "you" } }
+
+@derive(std.Json)
+pub struct Agent {
+    on: bool = true
+    model: str = ""
+    effort: str = "medium"
+    /// Claude's permission mode, Codex's sandbox
+    mode: str = ""
+    /// where the program is, when it isn't on PATH
+    path: str = ""
+}
+@derive(std.Json)
+pub struct Agents {
+    claude: Agent = Agent { model: "sonnet", mode: "auto" }
+    codex: Agent = Agent { model: "auto", mode: "workspace-write" }
+    opencode: Agent = Agent {}
+}
+@derive(std.Json)
+pub struct NightCfg {
+    hours: f64 = 10.0
+    /// Claude and Codex rest at this % of their usage
+    limit: f64 = 90.0
+    rounds: u64 = 8
+    passes: u64 = 5
+}
+@derive(std.Json)
+pub struct Planner { model: str = "opus", effort: str = "medium" }
+@derive(std.Json)
+pub struct Nvidia { model: str = "auto" }
+@derive(std.Json)
+pub struct Cfg {
+    /// where new projects go
+    projects: str = ""
+    /// what typing starts: night or quick (Shift+Tab)
+    mode: str = "night"
+    /// low, medium, high, ultra or max (Ctrl+S)
+    speed: str = "low"
+    /// quick at low speed: show the design and wait for Enter
+    approve: bool = true
+    timeoutMin: f64 = 30.0
+    planner: Planner = Planner {}
+    night: NightCfg = NightCfg {}
+    nvidia: Nvidia = Nvidia {}
+    agents: Agents = Agents {}
+}
+
+pub fn Cfg.agent(c: Cfg, n: u64) -> view Agent { if n == CLAUDE { c.agents.claude } else if n == CODEX { c.agents.codex } else { c.agents.opencode } }
+
+/// Where things are, read once at the start.
+pub struct Env {
+    win: bool
+    home: str
+    conf: str
+    tmp: str
+    path: str
+    /// testing: pretend agents. "" is the real thing
+    fake: str
+    fake_file: str
+    nim: str
+    vars: Vec<str>
+}
+
+pub fn is_win() -> bool { std.os.target() is .Windows }
+
+pub fn Env.read() -> Env needs { std.sys.Env } {
+    let var = std.sys.Env.var("HOME") ?? ""
+    let home = if is_win() || var.is_empty() { std.sys.Env.var("USERPROFILE") ?? var } else { var }
+    let conf = std.sys.Env.var("HIVE_HOME") ?? ""
+    let vars: Vec<str> = []
+    for kv in std.sys.Env.vars() { // hive may be started from inside Claude Code, and nobody but hive gets the key
+        let k = std.text.ascii_upper_str(kv.0)
+        if k.is_empty() || k.starts_with("CLAUDE_CODE") || k == "CLAUDECODE" || k == "NVIDIA_API_KEY" || k.starts_with("=") { continue }
+        vars.push("${kv.0}=${kv.1}")
+    }
+    let tmp = if is_win() { std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? home } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+    Env {
+        win: is_win()
+        conf: if conf.is_empty() { join(join(home, ".config"), "hive") } else { conf }
+        tmp
+        path: std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
+        fake: std.sys.Env.var("HIVE_FAKE") ?? ""
+        fake_file: std.sys.Env.var("HIVE_FAKE_FILE") ?? ""
+        nim: std.sys.Env.var("HIVE_NVIDIA_URL") ?? "https://integrate.api.nvidia.com/v1"
+        vars
+        home
+    }
+}
+
+// ── files ──
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) ?? false }
+pub fn read(p: str) -> str needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(p) ?? Vec.new<u8>()
+    let t = std.text.from_utf8_lossy(b)
+    if t.starts_with("\u{feff}") { t[3..t.len()].clone() } else { t }
+}
+/// Writes beside the file and swaps it in, so a crash never leaves half a file. Windows can lock a file for a
+/// moment (antivirus, an editor), so it tries a few times.
+pub fn write(p: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if (try std.path.parent_in(std.path.host_flavor(), p)) is .Ok(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+    for _ in 0..40 {
+        if (try std.sys.Fs.write_atomic(p, std.bytes.of_str(text))).is_ok() { return true }
+        std.time.sleep(std.time.millis(25))
+    }
+    false
+}
+pub fn append(p: str, text: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(p, .Append) catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+}
+pub fn remove(p: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(p) }
+
+pub fn Cfg.load(e: Env) -> Cfg needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let file = join(e.conf, "config.json")
+    let c = Cfg {}
+    if exists(file) {
+        c = std.json.decode<Cfg>(read(file)) catch { std.json.Bad { .. } => fail Trouble { why: "$file isn't valid. Fix it, or delete it to get the defaults back." } }
+    }
+    if c.projects.is_empty() { c.projects = join(join(e.home, "Documents"), "hive") }
+    if !exists(file) { let _ = write(file, "${std.json.format_pretty(std.json.encode(c)) ?? ""}\n") }
+    c.night.hours = std.num.clamp(c.night.hours, 0.01, 72.0)
+    c.night.limit = std.num.clamp(c.night.limit, 5.0, 100.0)
+    c.night.rounds = std.num.clamp(c.night.rounds, 1, 50)
+    c.night.passes = std.num.clamp(c.night.passes, 1, 50)
+    c.timeoutMin = std.num.max(c.timeoutMin, 0.01)
+    if c.agents.codex.model.is_empty() { c.agents.codex.model = "auto" }
+    // never the modes that switch every safety check off
+    if c.agents.claude.mode.is_empty() || std.text.ascii_lower_str(c.agents.claude.mode).contains("bypass") { c.agents.claude.mode = "auto" }
+    if c.agents.codex.mode.is_empty() || std.text.ascii_lower_str(c.agents.codex.mode).contains("danger") { c.agents.codex.mode = "workspace-write" }
+    if level_index(c.speed) is .None { c.speed = "low" }
+    c
+}
+/// Keeps one choice made in the window.
+pub fn Cfg.save(c: Cfg, e: Env) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = write(join(e.conf, "config.json"), "${std.json.format_pretty(std.json.encode(c)) ?? ""}\n")
+}
+
+pub struct Trouble { why: str }
+impl std.Show for Trouble { fn show(x: Self, mut s: str) { s.push(x.why) } }
+/// Stopped or closed: everything unwinds to the window.
+pub struct Halt {}
+
+// ── speed ──
+pub struct Level {
+    name: str
+    does: str
+    /// speed, usage, risk: 1 to 5
+    meters: [u64; 3]
+    /// seats for Claude, Codex, the intern
+    crew: [u64; 3]
+    /// how many review at once
+    eyes: u64 = 1
+    /// a small change to an existing app goes to one quick worker
+    snap: bool = false
+    /// how often a piece may be split again
+    split: u64 = 0
+    /// may two work in the same file?
+    share: bool = false
+    tiny: bool = false
+    /// how many polishing laps
+    polish: u64 = 0
+    risky: bool = false
+}
+pub const LEVELS: u64 = 5
+pub fn level(i: u64) -> Level {
+    match i {
+        0 => Level { name: "low", does: "One agent at a time, down the pipeline. The careful way.", meters: [1, 1, 1], crew: [0, 0, 0] }
+        1 => Level { name: "medium", does: "Free interns side by side, only on parts that share no files. Faster, for about the same usage.", meters: [2, 1, 1], crew: [0, 0, 3], eyes: 2 }
+        2 => Level { name: "high", does: "Everyone builds at once: Claude, Codex and the interns, each on their own files.", meters: [3, 3, 2], crew: [3, 2, 2], eyes: 4, snap: true }
+        3 => Level { name: "ultra", does: "Twice the crew, and a worker whose piece is too big splits it up and gets helpers.", meters: [4, 4, 3], crew: [6, 3, 3], eyes: 6, snap: true, split: 1, share: true, risky: true }
+        _ => Level { name: "max", does: "The swarm. Up to 24 workers, most of them Haiku, on tiny pieces, then polished a few lines at a time until nobody finds anything.", meters: [5, 5, 5], crew: [16, 5, 3], eyes: 8, snap: true, split: 2, share: true, tiny: true, polish: 3, risky: true }
+    }
+}
+pub fn level_index(name: str) -> Option<u64> {
+    for i in 0..LEVELS { if level(i).name == name { return .Some(i) } }
+    .None
+}

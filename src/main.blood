@@ -1,0 +1,197 @@
+/// hive: all your coding agents in one window.
+///   hive                      the window, in this project or with your recent ones
+///   hive run "…" --yes        one job without the window
+namespace hive
+
+const HELP: str = "hive                       open the window here, or pick a project
+hive new [name]            start a new project
+hive run \"…\" --yes         one job without the window (--night, --speed low|medium|high|ultra|max)
+hive undo                  put the files back as they were before the last job
+hive uuc                   how much work Claude and Codex have left, in lines of code
+hive key                   save your free NVIDIA key (typed hidden)
+hive setup                 put hive on your PATH, and /hive into Claude Code
+hive doctor                what it found on this PC
+hive selftest              a whole job with pretend agents, no tokens
+"
+
+fn p(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$t\n") }
+fn row(ok: bool, name: str, t: str) needs { std.sys.Stdio } { p("${if ok { "✓" } else { "✗" }} ${fill(name, 12)}$t") }
+
+fn wait_for(c: std.sys.Command, limit: u64) -> Ran needs { World } {
+    let k = Kid.start(c, "", limit) catch { std.sys.IoError { kind, .. } => return Ran { code: 0 - 1, err: kind.message() } }
+    let out: Vec<str> = []
+    while !k.poll(mut out) { std.time.sleep(std.time.millis(20)) }
+    let r = Ran { code: k.code(), out: std.text.join(out, "\n"), err: if k.why.is_empty() { k.errors() } else { "took too long" } }
+    k.end()
+    r
+}
+fn doctor(mut a: App) needs { World } {
+    p("hive $VERSION, written in Blood\n")
+    if which(a.env, "git") is .Some(g) {
+        let v = line(wait_for(command(a.env, g, ["--version"], a.env.tmp), 20000).out, 60).replace("git version ", "")
+        let n = v.split(".")
+        let x = std.num.parse_u64(n[0]) ?? 0
+        let y = if n.len() > 1 { std.num.parse_u64(n[1]) ?? 0 } else { 0 }
+        let good = x > 2 || x == 2 && y >= 38
+        row(good, "git", if good { v } else { "$v is too old for more than one worker: winget upgrade Git.Git" })
+    } else { row(false, "git", "not found, and hive needs it: winget install Git.Git") }
+    row(which(a.env, "curl").is_some(), "curl", if which(a.env, "curl").is_some() { "found" } else { "not found: the free intern needs it" })
+    for w in 0..3u64 {
+        if !a.cfg.agent(w).on { row(true, label(w), "off in the settings"); continue }
+        let .Some(g) = program(a.env, a.cfg, w) else { row(false, label(w), "not found"); continue }
+        let r = wait_for(command(a.env, g, ["--version"], a.env.tmp), 40000)
+        row(r.code == 0, label(w), if r.code == 0 { line(r.out, 60) } else { "found, but doesn't start: ${line(r.err, 120)}" })
+    }
+    row(!a.key.is_empty(), "NVIDIA", if a.key.is_empty() { "no key yet: hive key" } else { "key saved, using ${free_model(a.cfg)}" })
+    for w in [CLAUDE, CODEX] {
+        if !a.has[w] || !a.cfg.agent(w).on { continue }
+        a.usage(w)
+        row(true, "${label(w)} use", if fullest(a.uses[w].w) is .Some(f) { "${round(f.percent)}% of the limit used" } else { "doesn't say how much is used: hive will only notice when the limit is hit" })
+    }
+    if a.has[CODEX] { let m = if a.models.is_empty() { "" } else { a.models[0].clone() }; row(true, "Codex uses", if m.is_empty() { "its default model" } else { m }) }
+    let (free, total) = memory()
+    if total > 0 { row(true, "memory", "${free / 1000000000} of ${total / 1000000000} GB free") }
+    p("\nsettings  ${join(a.env.conf, "config.json")}\nprojects  ${a.cfg.projects}\n\nThis doesn't check that you're signed in. Run each agent once by hand for that.")
+}
+
+const SKILL: str = r#"---
+name: hive
+description: Hand a job to the hive, so a team of agents does it instead of this conversation.
+disable-model-invocation: true
+argument-hint: what you want done
+allowed-tools: Read, Glob, Grep, Write, Bash("HIVE" submit *)
+---
+The user wants this done by the hive (a program that shares work between Claude Code, Codex and OpenCode):
+
+$ARGUMENTS
+
+Don't do the work yourself and don't explain it. You only write the order:
+
+1. Write `.hive/draft.json` in the project folder: {"goal": "everything the user wants, complete"}. Include every decision and detail from this conversation the agents need, because they can't see it.
+2. Run: "HIVE" submit .hive/draft.json
+3. If it prints a problem, fix the file and run it again. Otherwise reply with exactly: Sent to the hive.
+"#
+fn setup(e: Env) -> u8 needs { World } {
+    let me = std.sys.Process.self_path() ?? ""
+    let bin = join(join(e.home, ".local"), "bin")
+    let dest = join(bin, if e.win { "hive.exe" } else { "hive" })
+    if lower_path(me) != lower_path(dest) {
+        let _ = try std.sys.Fs.make_dir_all(bin)
+        let _ = try std.sys.Fs.rename(dest, "$dest.old") // a running hive can't be overwritten on Windows, but it can be moved
+        std.sys.Fs.copy_file_with(me, dest, std.sys.CopyOptions {}) catch { std.sys.IoError { .. } => { p("can't write $dest"); return 1 } }
+        remove("$dest.old")
+        let _ = run(command(e, Prog { file: "chmod" }, ["755", dest.clone()], e.tmp))
+    }
+    let _ = try Cfg.load(e)
+    let skill = join(e.home, ".claude/skills/hive/SKILL.md")
+    let _ = write(skill, SKILL.replace("HIVE", dest.replace("\\", "/")))
+    p("hive is set up. It wrote:\n  $dest\n  ${join(e.conf, "config.json")}\n  $skill")
+    let old = join(bin, "hive.cmd") // from the Node version; Windows would find the .exe first anyway
+    if e.win && exists(old) && read(old).contains("hive.mjs") { remove(old); p("removed $old (the old Node version of hive)") }
+    let on = false
+    for d in std.path.split_paths(e.path) { if lower_path(d.replace("\"", "")) == lower_path(bin) { on = true } }
+    p(if on { "\nNext: open a new terminal and type  hive selftest" } else { "\n$bin isn't on your PATH yet, so \"hive\" won't be found.\nAdd it: Start → \"Edit environment variables for your account\" → Path → New." })
+    0
+}
+/// From /hive in Claude Code: drop the order in the inbox.
+fn submit(e: Env, file: str) -> u8 needs { World } {
+    let v = parse_json(read(file)) ?? std.json.Value.Null
+    if line(jstr(v, "goal")).is_empty() { p("\"goal\" is missing, or $file isn't JSON"); return 1 }
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    if not_a_project(e.home, cwd) { p("$cwd isn't a project folder. Make one first and write .hive/draft.json there."); return 1 }
+    let _ = write(join(join(join(cwd, ".hive"), "inbox"), "${ms()}.json"), v.encode())
+    remove(file)
+    p(if taken(cwd) { "ok: sent to the open hive" } else { "ok: saved. Tell the user to run \"hive\" in $cwd" })
+    0
+}
+
+fn windowed(move e: Env, move c: Cfg, root: str, key: bool = false) -> u8 needs { World } {
+    let ui = Ui.open() catch { Trouble { why } => { p(why); return 1 } }
+    let a = App.new(move e, move c, move ui)
+    let bad = ""
+    if !root.is_empty() { a.open(root) catch { Trouble { why } => { bad = why } } }
+    if key { a.ask_key() }
+    if bad.is_empty() { a.loop_() }
+    a.end()
+    if bad.is_empty() { 0 } else { p(bad); 1 }
+}
+fn run_plain(move e: Env, move c: Cfg, root: str, text: str) -> u8 needs { World } {
+    let a = App.new(move e, move c, Ui.none())
+    a.plain = true
+    let bad = ""
+    try { a.open(root)?; a.job(text)?; while !a.queue.is_empty() && a.s.mode == "idle" { let q = a.queue.remove(0) ?? ""; a.job(q)? } } catch { Trouble { why } => { bad = why }, Halt {} => {} }
+    if !bad.is_empty() { p(bad) } else if a.s.mode == "paused" { p(a.s.note) }
+    let ok = bad.is_empty() && a.s.mode == "idle" && a.s.result == "ok"
+    a.end()
+    if ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { World } {
+        let args = std.os.args()
+        let cmd = if args.is_empty() { "" } else { args[0].clone() }
+        match cmd { // no settings needed for these
+            "__fake" => { return if args.len() > 1 { fake_agent(args[1], args, std.sys.Process.self_path() ?? "") } else { 2 } }
+            "__check" => { return fake_check() }
+            "__bench" => { return fake_bench() }
+            "selftest" => { return selftest() }
+            "--version" | "-v" | "version" => { p(VERSION); return 0 }
+            "help" | "--help" | "-h" => { p(HELP); return 0 }
+            _ => {}
+        }
+        let e = Env.read()
+        sweep(e)
+        let c = Cfg.load(e) catch { Trouble { why } => { p(why); return 1 } }
+        let here = std.sys.Fs.resolve(".") ?? "."
+        let project = if not_a_project(e.home, here) { "" } else { here.clone() }
+        match cmd {
+            "" => {
+                // a folder with nothing of hive's in it still opens: that's how you use it on an app you already have
+                windowed(move e, move c, project)
+            }
+            "new" => {
+                let dir = new_project(c, if args.len() > 1 { args[1].clone() } else { "project" }) catch { Trouble { why } => { p(why); return 1 } }
+                windowed(move e, move c, dir)
+            }
+            "run" => {
+                let words: Vec<str> = []
+                let yes = false
+                c.mode = "quick"
+                let i: u64 = 1
+                while i < args.len() {
+                    match args[i] {
+                        "--yes" | "-y" => { yes = true }
+                        "--night" => { c.mode = "night" }
+                        "--speed" => { i += 1; if i >= args.len() || level_index(args[i]).is_none() { p("speeds: low, medium, high, ultra, max"); return 2 }; c.speed = args[i].clone() }
+                        _ => { words.push(args[i].clone()) }
+                    }
+                    i += 1
+                }
+                let text = std.text.join(words, " ")
+                if text.trim().is_empty() { p("what should it do?  hive run \"add a dark mode\" --yes"); return 2 }
+                if !yes { p("Agents will change files in $here without asking. Add --yes to start."); return 2 }
+                run_plain(move e, move c, here, text)
+            }
+            "undo" => {
+                let a = App.new(move e, move c, Ui.none())
+                let t = try { a.open(here)?; a.undo()? } catch { Trouble { why } => why }
+                a.end()
+                p(t)
+                0
+            }
+            "uuc" => {
+                let a = App.new(move e, move c, Ui.none())
+                for w in [CLAUDE, CODEX] { if a.has[w] && a.cfg.agent(w).on { a.usage(w) } }
+                a.count()
+                for l in a.uuc.table(a.cfg) { p(l) }
+                a.end()
+                0
+            }
+            "doctor" => { let a = App.new(move e, move c, Ui.none()); doctor(mut a); a.end(); 0 }
+            "key" => { windowed(move e, move c, project, true) }
+            "setup" => setup(e)
+            "submit" => if args.len() > 1 { submit(e, args[1]) } else { p("which file?"); 2 }
+            _ => { p("$cmd isn't something hive knows.\n\n$HELP"); 2 }
+        }
+    }
+}

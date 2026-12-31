@@ -1,0 +1,40 @@
+/// The two things hive asks the PC itself: how much memory is free, and to please stay awake.
+namespace hive
+
+@repr(C) @derive(Copy)
+struct MemoryStatus { len: u32 = 64, load: u32 = 0, total: u64 = 0, free: u64 = 0, page_total: u64 = 0, page_free: u64 = 0, virt_total: u64 = 0, virt_free: u64 = 0, virt_ext: u64 = 0 }
+
+pub extern service Kernel {
+    @target(os: "windows")
+    priv fn memory(mut m: MemoryStatus) -> i32 = "GlobalMemoryStatusEx"
+    @target(os: "windows")
+    priv fn stay_awake(flags: u32) -> u32 = "SetThreadExecutionState"
+}
+
+pub layer World = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Kernel }
+
+/// Free and total memory in bytes. (0, 0) when the PC doesn't say.
+pub fn memory() -> (u64, u64) needs { Kernel, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let m = MemoryStatus {}
+        if Kernel.memory(mut m) != 0 { return (m.free, m.total) }
+        return (0, 0)
+    }
+    let free: u64 = 0
+    let total: u64 = 0
+    for l in read("/proc/meminfo").lines() {
+        let w = l.split_whitespace()
+        if w.len() < 2 { continue }
+        if w[0] == "MemAvailable:" { free = (std.num.parse_u64(w[1]) ?? 0) * 1024 }
+        if w[0] == "MemTotal:" { total = (std.num.parse_u64(w[1]) ?? 0) * 1024 }
+    }
+    (free, total)
+}
+/// Call it now and then while a job runs. The screen may still turn off.
+pub fn keep_awake(on: bool) needs { Kernel } {
+    if std.os.target() is .Windows { let _ = Kernel.stay_awake(if on { 0x80000001 } else { 0x80000000 }) }
+}
+/// What one worker needs, measured and rounded up.
+pub fn heavy(who: u64) -> u64 { if who == INTERN { 1000000000 } else if who == CLAUDE { 350000000 } else { 250000000 } }
+/// Is there room for one more? 2 GB always stay free for the rest of the PC.
+pub fn room_for(who: u64) -> bool needs { Kernel, std.sys.Fs } { let (free, _) = memory(); free == 0 || free > heavy(who) + 2000000000 }

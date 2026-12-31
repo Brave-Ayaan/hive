@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const [name, ...args] = process.argv.slice(2), P = +(process.env.CHAOS || 0.35);
 let input = ''; for await (const c of process.stdin) input += c;
+if (!input) process.exit(1); // nobody told it what to do
 const r = Math.random, pick = a => a[Math.floor(r() * a.length)], put = (f, t) => { fs.mkdirSync(path.dirname(path.resolve(f)), { recursive: true }); fs.writeFileSync(f, t); };
 const say = o => process.stdout.write(JSON.stringify(o) + '\n'), sleep = ms => new Promise(x => setTimeout(x, ms));
 const job = /\n---\n# (.*)\n\n(?![^]*\n---\n# )/.exec(input)?.[1] || '';

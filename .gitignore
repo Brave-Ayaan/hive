@@ -4,3 +4,6 @@ node_modules/
 .env*
 *.log
 *.zip
+/hive
+/hive.exe
+__pycache__/

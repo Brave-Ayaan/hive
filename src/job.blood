@@ -1,0 +1,564 @@
+/// A job, from your words to a finished app:
+///   design → refine → build → review → (polish) → 10x → break → speed → final        a night
+///   design → build → review → (polish) → final                                        a quick one
+/// After every change hive runs the check. Once the app has worked, a change that breaks it is fixed or taken back, so
+/// however long this runs, the app never ends up worse.
+namespace hive
+
+fn App.snap(a: App) -> view Snaps { a.snaps[0] }
+fn chain_of(xs: [u64]) -> Vec<u64> { xs.to_vec() }
+
+/// Who writes code, in order.
+fn App.hands(a: App) -> Vec<u64> { if a.fast() && a.lv().crew[CLAUDE] > 0 { [CLAUDE, CODEX, INTERN] } else if a.fast() { [INTERN, CODEX, CLAUDE] } else { [INTERN] } }
+
+pub struct Changed { ok: bool, before: str = "", data: Option<std.json.Value> = .None }
+/// One change by an agent, kept only if the app still works afterwards.
+fn App.change(mut a: App, title: str, body: str, who: Vec<u64>, rescue: bool = false, big: bool = false) -> Changed needs { World } fails { Halt, Trouble } {
+    let before = a.snap().take("before: ${line(title, 60)}")?
+    a.n.half = before.clone() // stopped in the middle: this stays set, see `tidy_up`
+    a.save()
+    let r = a.ask(who, Ask { title: title.clone(), body: body.clone(), schema: S_DONE.clone(), big })?
+    let .Some((by, d)) = r else { a.say(HUB, "skipped: $title"); a.n.half = ""; return Changed { ok: false, before } }
+    let _ = a.snap().take("written")?
+    note(a.env, by, 0.0, a.snap().lines(before), false)
+    let c = a.test()?
+    let hands = a.hands()
+    for _ in 0..3 {
+        if c.ok { break }
+        let why = if c.why.is_empty() { "" } else { " (${c.why})" }
+        if a.ask(hands, Ask { title: "fix the failing check", schema: S_DONE.clone(), body: "You were doing: $title\n\"${a.n.check}\" now fails$why. Find the real cause and fix it. End of its output:\n\n${c.out}" })?.is_none() { break }
+        c = a.test()?
+    }
+    if !c.ok && rescue && (a.usable(CODEX) || a.usable(CLAUDE)) {
+        let _ = a.ask([CODEX, CLAUDE], Ask { title: "get the check passing", schema: S_DONE.clone(), body: "The intern couldn't get \"${a.n.check}\" to pass after: $title. Fix it. End of its output:\n\n${c.out}" })?
+        c = a.test()?
+    }
+    a.n.half = ""
+    if !c.ok && a.n.green {
+        let _ = a.snap().take("didn't work")?
+        a.snap().back(before)?
+        a.n.undone += 1
+        a.say(HUB, "took back: $title (it broke the check)")
+        return Changed { ok: false, before, data: .Some(d) }
+    }
+    if c.ok && !c.none { a.n.green = true }
+    Changed { ok: c.ok, before, data: .Some(d) }
+}
+
+/// Stopped or closed in the middle: what's half there only stays if the app still works, and pieces that were merged but
+/// not checked get checked first.
+fn App.tidy_up(mut a: App) needs { World } fails { Halt, Trouble } {
+    if !a.n.half.is_empty() {
+        let half = a.n.half.clone()
+        if a.n.green { if !a.test()?.ok {
+            let _ = a.snap().take("half a change")?
+            a.snap().back(half)?
+            a.say(HUB, "took back a change that was only half done")
+        } }
+        a.n.half = ""
+        a.save()
+    }
+    if a.n.steps.is_empty() && a.n.redo.is_empty() { return }
+    let more = a.n.stage == "build" && a.fast() && a.n.redo.is_empty() && !a.n.tasks.filter({ t => !t.ok }).is_empty()
+    if !more { let _ = a.settle_all()? }
+}
+
+fn stage_text(x: str, fast: bool, short: bool) -> str {
+    match x {
+        "design" => "Claude designs it", "refine" => "Codex improves the design"
+        "build" => if fast { "everyone builds" } else { "the intern builds it" }
+        "review" => if fast { "the seniors review, all at once" } else { "the seniors review, the intern fixes" }
+        "polish" => "the swarm polishes, a few lines each", "10x" => "the hunt for the 10x fix", "break" => "the intern tries to break it"
+        "speed" => "every microsecond counts", "final" => if short { "last check" } else { "last look" }, _ => x.clone()
+    }
+}
+fn App.stage(mut a: App, to: str) needs { World } {
+    let x = to.clone()
+    if a.n.short && x == "refine" { x = "build" }
+    if x == "10x" && a.lv().polish > 0 && !a.n.polished { a.n.polished = true; a.n.lap = 0; x = "polish" }
+    if a.n.short && match x { "10x" | "break" | "speed" => true, _ => false } { a.n.looked = true; x = "final" }
+    a.n.stage = x.clone()
+    a.say(HUB, stage_text(x, a.fast(), a.n.short))
+    a.save()
+}
+
+pub fn App.worked(a: App) -> u64 needs { World } { a.n.used + if a.s.mode == "running" && a.since > 0 { ms() - a.since } else { 0 } }
+fn App.late(a: App) -> bool needs { World } { a.worked().to_f64() > a.cfg.night.hours * 3600000.0 }
+
+/// Starts a job in the open project.
+pub fn App.begin(mut a: App, idea: str, short: bool) needs { World } fails { Halt, Trouble } {
+    let had = a.n.check.clone()
+    let run = a.n.run.clone()
+    a.n = Night { idea: clip(idea, 8000), stage: "design", short, check: had, run }
+    a.s.goal = line(idea, 600)
+    a.s.note = ""
+    a.s.ended = false
+    a.s.mode = "running"
+    a.s.undone_from = ""
+    a.since = ms()
+    a.s.snap = a.snap().take("before this job")? // before anything is written, so undo takes everything back
+    a.s.snap_goal = a.s.goal.clone()
+    a.save()
+    if !short || a.cfg.speed == "low" { a.structure()? }
+    let rules = join(a.root, "PROMPT.md")
+    if !exists(rules) { let _ = write(rules, RULES) }
+    let goal = a.s.goal.clone()
+    a.say(HUB, "${if short { "quick job" } else { "night shift" }}: $goal")
+    a.handoff()
+    a.save()
+}
+/// The free model picks the basics, so Claude doesn't have to spend on it.
+fn App.structure(mut a: App) needs { World } fails { Halt } {
+    if a.key.is_empty() || !a.env.fake.is_empty() || !a.code().is_empty() { return }
+    a.act[HUB] = "the free model picks folders and tools"
+    let r = a.brain(p_structure(a.n.idea, a.tree(), a.env.win))
+    a.act[HUB] = ""
+    check_(a)?
+    let .Ok(v) = r else { return }
+    a.n.stack = line(jstr(v, "stack"), 300)
+    for f in jlist(v, "folders") {
+        let rel = line(jstr(f, "path"), 120).replace("\\", "/")
+        while rel.starts_with("./") || rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+        while rel.ends_with("/") { rel = rel[0..rel.len() - 1].clone() }
+        if rel.is_empty() || rel == "." || rel.contains("..") || rel.contains(":") || rel.starts_with(".hive") || a.n.folders.len() >= 20 { continue }
+        let why = line(jstr(f, "purpose"), 400)
+        let p = join(join(a.root, rel), "PROMPT.md")
+        if !exists(p) { let _ = write(p, "# $rel\n\n$why\n\nThe rules are in the main PROMPT.md. What's going on is in HANDOFF.md.\n") }
+        a.n.folders.push("$rel/ ${head(why, 160)}")
+    }
+}
+fn check_(a: App) fails { Halt } { if a.stop || a.quit { fail Halt {} } }
+
+/// One question to the free model, straight from hive.
+pub fn App.brain(mut a: App, prompt: str) -> Result<std.json.Value, str> needs { World } {
+    if a.key.is_empty() { return .Err("no NVIDIA key yet (/key)") }
+    let why = "no answer"
+    for i in 0..4u64 {
+        if i > 0 { let end = ms() + 4000 * (1 << i); while ms() < end && !a.stop && !a.quit { a.tick(50) } }
+        while !a.gate.turn() && !a.stop && !a.quit { a.tick(50) }
+        if a.stop || a.quit { return .Err("stopped") }
+        let dir = if a.dir.is_empty() { a.env.conf.clone() } else { join(a.dir, "tmp") }
+        let file = join(dir, "brain.json")
+        let _ = write(file, "{\"model\":${std.json.encode(free_model(a.cfg))},\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(prompt)}}],\"temperature\":0.2,\"max_tokens\":6000,\"stream\":false}")
+        let .Some((cmd, cfg)) = curl(a.env, a.key, "/chat/completions", file) else { return .Err("curl isn't installed") }
+        let k = Kid.start(cmd, cfg, 240000) catch { std.sys.IoError { .. } => return .Err("can't start curl") }
+        let out: Vec<str> = []
+        while !k.poll(mut out) && !a.stop && !a.quit { a.tick(30) }
+        let err = k.errors()
+        k.end()
+        remove(file)
+        let b = std.bytes.Bytes.new()
+        b.push_str(std.text.join(out, "\r\n"))
+        let .Some((status, _, _, from)) = head_of(b) else { why = if err.is_empty() { "NVIDIA can't be reached" } else { line(err, 120) }; continue }
+        if status == 401 || status == 403 { return .Err("NVIDIA refused the key (/key to change it)") }
+        if status != 200 { why = "NVIDIA answered $status"; if status < 500 && status != 408 && status != 429 { break }; continue }
+        let v = find_json(std.text.from_utf8_lossy(b.view_of()[from..b.len()].to_vec())) ?? std.json.Value.Null
+        let ch = jlist(v, "choices")
+        if !ch.is_empty() { if find_json(jstr(jsub(ch[0], "message"), "content")) is .Some(d) { return .Ok(d.clone()) } }
+        why = "NVIDIA answered without usable JSON"
+    }
+    .Err(why)
+}
+
+/// Runs the job until it's finished, stopped or out of agents.
+pub fn App.work(mut a: App) needs { World } {
+    if !a.busy() { return }
+    a.stop = false
+    a.s.mode = "running"
+    a.s.note = ""
+    a.since = ms()
+    for w in 0..3u64 { a.bench[w] = Bench {} }
+    a.save()
+    let bad: str = ""
+    try {
+        while a.n.stage != "end" {
+            check_(a)?
+            if a.late() && a.n.stage != "final" { a.say(HUB, "the time is up, wrapping up"); a.stage("final") }
+            a.tidy_up()?
+            match a.n.stage {
+                "design" => { a.do_design()? }
+                "refine" => { a.do_refine()? }
+                "build" => { a.do_build()? }
+                "review" => { a.do_review()? }
+                "polish" => { a.do_polish()? }
+                "10x" => { a.tenx(CLAUDE)?; a.tenx(CODEX)?; a.stage("break") }
+                "break" => { a.do_break()? }
+                "speed" => { a.do_speed()? }
+                _ => { a.do_final()? }
+            }
+            a.handoff()
+            a.save()
+            if a.s.mode == "approve" { break }
+        }
+    } catch {
+        Halt {} => {}
+        Trouble { why } => { bad = why }
+    }
+    for w in 0..4u64 { a.act[w] = "" }
+    a.hunt = ""
+    a.sw.live = false
+    keep_awake(false)
+    if a.s.mode != "running" && a.s.mode != "approve" && a.s.mode != "paused" { a.save(); return }
+    a.n.used += ms() - a.since
+    a.since = 0
+    if a.s.mode == "running" {
+        a.s.mode = "paused"
+        a.s.note = if !bad.is_empty() { "Something went wrong: $bad" } else { "Paused." }
+        if !bad.is_empty() { let t = a.s.note.clone(); a.say(HUB, t); a.ui.bell = true }
+    }
+    a.stop = false
+    a.save()
+}
+
+// ── the stages ──
+fn App.speed_note(mut a: App) -> str needs { World } {
+    if !a.fast() { return "" }
+    let c = a.crew()
+    p_speed(c[0] + c[1] + c[2], a.lv().tiny)
+}
+fn App.do_design(mut a: App) needs { World } fails { Halt, Trouble } {
+    if !a.n.check.is_empty() && !a.code().is_empty() { let c = a.test()?; a.n.green = c.ok }
+    let speed = a.speed_note()
+    let body = p_design(a.tree(), a.env.win, speed)
+    let r = a.ask([CLAUDE, CODEX, INTERN], Ask { title: "design the app", body, schema: S_DESIGN.clone(), look: true, big: true })?
+    let .Some((who, d)) = r else { fail Trouble { why: "nobody could write the design" } }
+    a.take(d)?
+    a.say(who, "design ready: ${a.n.tasks.len()} task${s_of(a.n.tasks.len())}", ALL)
+    a.stage("refine")
+    if a.n.short && !a.fast() && a.cfg.approve && !a.plain {
+        a.s.mode = "approve"
+        a.s.note = "Start these ${a.n.tasks.len()} task${s_of(a.n.tasks.len())}?"
+        a.ui.bell = true
+    }
+}
+fn App.take(mut a: App, d: std.json.Value) needs { World } fails { Trouble } {
+    let t: Vec<Task> = []
+    for x in jlist(d, "tasks") {
+        let body = clip(jstr(x, "do"), 8000)
+        if body.is_empty() || t.len() >= 60 { continue }
+        let needs_: Vec<u64> = []
+        for y in jlist(x, "needs") { if y.as_f64() is .Some(k) { if k >= 2.0 && k < 1000.0 { needs_.push(k.to_u64()) } } }
+        let title = line(jstr(x, "title"), 90)
+        t.push(Task { title: if title.is_empty() { line(body, 90) } else { title }, files: jstrs(x, "files", 30, 160), needs: needs_, body })
+    }
+    let spec = clip(jstr(d, "spec"), 16000)
+    if !spec.is_empty() { a.n.spec = spec }
+    let facts = jstrs(d, "facts", 30, 240)
+    if !facts.is_empty() { a.n.facts = facts }
+    if !t.is_empty() { a.n.tasks = t }
+    let run = line(jstr(d, "run"), 120)
+    if !run.is_empty() { a.n.run = run }
+    let c = if a.env.fake.is_empty() { safe_command(jstr(d, "check")) } else { line(jstr(d, "check"), 300) }
+    if c.is_empty() && !jstr(d, "check").trim().is_empty() { a.say(HUB, "won't run this check by itself: ${line(jstr(d, "check"), 100)}") }
+    if !c.is_empty() { a.n.check = c }
+    let b = if a.env.fake.is_empty() { safe_command(jstr(d, "bench")) } else { line(jstr(d, "bench"), 300) }
+    if !b.is_empty() { a.n.bench = b }
+    if a.n.tasks.is_empty() { fail Trouble { why: "the design has no tasks" } }
+}
+fn App.do_refine(mut a: App) needs { World } fails { Halt, Trouble } {
+    let t = "["
+    for x in a.n.tasks { if t.len() > 1 { t.push(",\n") }; t.push("{\"title\":${std.json.encode(x.title)},\"files\":${std.json.encode(x.files)},\"needs\":${std.json.encode(x.needs)},\"do\":${std.json.encode(x.body)}}") }
+    t.push("]")
+    let speed = a.speed_note()
+    let body = p_refine(t, a.n.check, a.n.bench, a.n.run, speed)
+    if a.ask([CODEX, CLAUDE, INTERN], Ask { title: "improve the design", body, schema: S_DESIGN.clone(), look: true })? is .Some((who, d)) {
+        a.take(d)?
+        a.say(who, "design improved: ${a.n.tasks.len()} task${s_of(a.n.tasks.len())}", ALL)
+    }
+    a.stage("build")
+}
+/// What you typed meanwhile becomes a task.
+fn App.queued(mut a: App) -> bool {
+    let any = !a.queue.is_empty()
+    for q in a.queue { a.n.tasks.push(Task { title: line(q, 90), body: q.clone() }) }
+    a.queue.clear()
+    any
+}
+fn build_body(t: Task) -> str { "Write this completely, line by line:\n${t.body}\n\nFiles: ${if t.files.is_empty() { "as the design says" } else { std.text.join(t.files, ", ") }}. All the thinking is done; follow the design exactly." }
+
+fn App.do_build(mut a: App) needs { World } fails { Halt, Trouble } {
+    let _ = a.queued()
+    while a.n.i < a.n.tasks.len() && a.n.tasks[a.n.i].ok { a.n.i += 1 }
+    let total = a.n.tasks.len()
+    let i = a.n.i
+    if i >= total { a.stage("review"); return }
+    if !a.fast() || i == 0 && a.code().is_empty() { // at speed too, the first task lays the ground for everyone else, alone
+        let t = a.n.tasks[i].clone()
+        a.say(HUB, "${i + 1}/$total ${t.title}", if a.fast() { NOBODY } else { INTERN })
+        let more = if a.fast() { " Many developers start from what you leave here." } else { "" }
+        let hands = a.hands()
+        let r = a.change("task ${i + 1} of $total: ${t.title}", "${build_body(t)}$more", hands, i > 0)?
+        a.n.tasks[i].ok = true
+        a.n.done.push("${t.title}${if r.ok { "" } else { " (check not passing yet)" }}")
+        a.n.i += 1
+        return
+    }
+    let work: Vec<Piece> = []
+    let at: Vec<(u64, u64)> = [] // task number → piece number
+    for k in i..total { if !a.n.tasks[k].ok { at.push((k + 1, at.len() + 1)) } }
+    for k in i..total {
+        let t = a.n.tasks[k].clone()
+        if t.ok { continue }
+        let after: Vec<u64> = []
+        for x in t.needs { for y in at { if y.0 == x && x != k + 1 { after.push(y.1) } } }
+        work.push(Piece { title: t.title.clone(), body: "Write this completely, line by line:\n${t.body}\n\nAll the thinking is done; follow the design exactly.", files: t.files.clone(), needs: after, task: .Some(k) })
+    }
+    let c = a.crew()
+    a.say(HUB, "${work.len()} piece${s_of(work.len())} for ${c[0] + c[1] + c[2]} workers")
+    let t0 = ms()
+    let (p, again) = a.swarm(move work, "build")?
+    for x in p {
+        let .Some(k) = x.task else { continue }
+        if x.of != 0 { continue }
+        a.n.tasks[k].ok = true
+        if !a.n.tasks[k].said { a.n.tasks[k].said = true; a.n.done.push("${x.title}${if x.st == .Failed { " (NOT done)" } else { "" }}") }
+        if x.st == .Failed { a.n.open.push(Issue { file: if x.files.is_empty() { "" } else { x.files[0].clone() }, problem: "not built yet: ${x.title}", fix: head(a.n.tasks[k].body, 700) }) }
+    }
+    a.say(HUB, "${p.len()} piece${s_of(p.len())} in ${span(ms() - t0)}, up to ${a.sw.peak} at once${if again > 0 { ", $again done again" } else { "" }}")
+}
+fn issues_in(d: std.json.Value, file: str = "") -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    for x in jlist(d, "issues") {
+        let p = line(jstr(x, "problem"), 500)
+        if p.is_empty() || out.len() >= 15 { continue }
+        let f = line(jstr(x, "file"), 160)
+        out.push(Issue { file: if f.is_empty() { file.clone() } else { f }, problem: p, fix: line(jstr(x, "fix"), 700) })
+    }
+    out
+}
+fn list_of(b: Vec<Issue>) -> str {
+    let out = ""
+    for i in 0..b.len() { out.push("${i + 1}. ${b[i].file}: ${b[i].problem}\n"); if !b[i].fix.is_empty() { out.push("   Fix: ${b[i].fix}\n") } }
+    out
+}
+/// Works through the open bugs: everyone on his own file at speed, else a few at a time.
+fn App.fix_all(mut a: App, from: str) needs { World } fails { Halt, Trouble } {
+    if a.fast() && a.n.open.len() > 1 {
+        let work: Vec<Piece> = []
+        for x in a.n.open {
+            let f = std.text.ascii_lower_str(x.file).split(":")[0].clone()
+            let i = work.find_index { w => std.text.ascii_lower_str(if w.files.is_empty() { "" } else { w.files[0].clone() }) == f } ?? work.len()
+            let one = "${x.file}: ${x.problem}${if x.fix.is_empty() { "" } else { "\n   Fix: ${x.fix}" }}"
+            if i == work.len() { work.push(Piece { kind: "fix", title: "bugs in ${if f.is_empty() { "the app" } else { x.file.split(":")[0].clone() }}", files: if f.is_empty() { [] } else { [x.file.split(":")[0].clone()] }, body: "$from went through the code and found these. Fix every one, completely:\n- $one", bugs: 1 }) }
+            else { work[i].body.push("\n- $one"); work[i].bugs += 1 }
+        }
+        if work.len() > 1 {
+            let (p, _) = a.swarm(move work, "fix")?
+            for x in p { if x.st == .Done { a.n.fixed += x.bugs } }
+            a.n.open = []
+            a.save()
+            return
+        }
+    }
+    while !a.n.open.is_empty() {
+        let k = std.num.min(a.n.open.len(), 4)
+        let b = a.n.open.slice(0, k)
+        let hands = a.hands()
+        let r = a.change("fix $k bug${s_of(k)}", "$from went through the code and found these. Fix every one, completely, and add a test for each where that's possible:\n${list_of(b)}", hands)?
+        if r.ok { a.n.fixed += k }
+        a.n.open = a.n.open.slice(k, a.n.open.len())
+        a.handoff()
+        a.save()
+    }
+}
+fn App.do_review(mut a: App) needs { World } fails { Halt, Trouble } {
+    if a.queued() { a.n.clean = 0; a.stage("build"); return }
+    if !a.n.open.is_empty() { a.fix_all("The senior developers")? }
+    let fast = a.fast()
+    let most = if a.n.short { if fast { 1 } else { 2 } } else { a.cfg.night.rounds }
+    if a.n.round >= most || a.n.clean >= (if fast || a.n.short { 1 } else { 2 }) { a.stage("10x"); return }
+    if !fast {
+        let r = a.ask(if a.n.round % 2 == 1 { [CLAUDE, CODEX, INTERN] } else { [CODEX, CLAUDE, INTERN] }, Ask { title: "code review, round ${a.n.round + 1}", schema: S_REVIEW.clone(), look: true, body: "You're a senior developer reviewing the intern's code. Read the code itself. $P_LOOK${if a.n.round > 0 { " Earlier rounds were fixed already." } else { "" }}" })?
+        a.n.round += 1
+        if r is .Some((who, d)) {
+            a.n.open = issues_in(d)
+            let k = a.n.open.len()
+            a.say(who, if k > 0 { "round ${a.n.round}: $k thing${s_of(k)} to fix" } else { "round ${a.n.round}: nothing left to complain about" }, INTERN)
+        }
+    } else {
+        let work: Vec<Piece> = [Piece { kind: "look", title: "how the pieces fit together", body: "The parts of this app were written at the same time by people who couldn't see each other's work. Check only the seams: imports, names, signatures, data shapes, the same thing built twice, things nobody built. $P_LOOK" }]
+        for f in share(a.code(), a.lv().eyes - 1) { work.push(Piece { kind: "look", title: "review ${if f.len() > 1 { "${f.len()} files" } else { f[0].clone() }}", body: "You're a senior developer reviewing this code. Read these files completely: ${std.text.join(f, ", ")}. $P_LOOK" }) }
+        let p = a.pool(move work, "review")?
+        a.n.round += 1
+        a.n.open = []
+        for x in p { for y in x.issues { if a.n.open.len() < 60 { a.n.open.push(y.clone()) } } }
+        let k = a.n.open.len()
+        a.say(HUB, if k > 0 { "round ${a.n.round}: $k thing${s_of(k)} to fix" } else { "round ${a.n.round}: nothing left to complain about" })
+    }
+    if a.n.open.is_empty() { a.n.clean += 1 } else { a.n.clean = 0 }
+}
+/// Splits files into `k` even lists.
+fn share(files: Vec<str>, k: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for i in 0..files.len() { if out.len() < k { out.push([files[i].clone()]) } else { out[i % k].push(files[i].clone()) } }
+    out
+}
+/// Max speed: a few lines each, again and again, until nobody finds anything.
+fn App.do_polish(mut a: App) needs { World } fails { Halt, Trouble } {
+    let laps = a.lv().polish
+    if a.n.lap >= laps { a.stage("10x"); return }
+    a.n.lap += 1
+    let all: Vec<(str, u64)> = []
+    let total: u64 = 0
+    for f in a.code() { let k = read(join(a.root, f)).trim_end().lines().len(); if k > 0 { total += k; all.push((f.clone(), k)) } }
+    let size = std.num.max(10, (total + 47) / 48) // at most about 48 pieces a lap
+    let work: Vec<Piece> = []
+    for x in all {
+        let from: u64 = 1
+        while from <= x.1 {
+            let to = std.num.min(x.1, from + size - 1)
+            if x.1 - to < size / 2 { to = x.1 }
+            work.push(Piece { kind: "polish", title: "${x.0}:$from-$to", files: [x.0.clone()], body: "Lines $from to $to of ${x.0} are yours, nothing else. Read around them for context. Make them right: bugs, edge cases, clumsy or slow code, unclear names inside them. What they do for the rest of the app stays the same. If they're already good, change nothing." })
+            from = to + 1
+        }
+    }
+    if work.is_empty() { a.stage("10x"); return }
+    a.say(HUB, "lap ${a.n.lap}: ${work.len()} piece${s_of(work.len())} of about $size lines")
+    let (p, _) = a.swarm(move work, "polish")?
+    let better: u64 = 0
+    for x in p { if x.bugs == 1 { better += 1 } } // `bugs` marks a polished piece that changed something
+    a.say(HUB, if better > 0 { "lap ${a.n.lap}: $better got better" } else { "lap ${a.n.lap}: nobody found anything" })
+    if better == 0 { a.n.lap = laps }
+}
+/// Told to each senior once per project, never again.
+fn App.tenx(mut a: App, who: u64) needs { World } fails { Halt, Trouble } {
+    if a.n.short || (if who == CLAUDE { a.s.tenx_claude } else { a.s.tenx_codex }) || !a.usable(who) { return }
+    if !a.room(who) { return }
+    if who == CLAUDE { a.s.tenx_claude = true } else { a.s.tenx_codex = true }
+    a.save()
+    let r = a.change("the 10x fix", P_TENX, [who], false, true)?
+    if r.data is .Some(d) {
+        let t = line(jstr(d, "summary"), 300)
+        a.say(who, if r.ok { "10x: $t" } else { "tried a 10x fix, but it broke things: $t" }, ALL)
+        if r.ok { a.n.done.push("10x fix (${label(who)}): $t") }
+    }
+}
+fn App.do_break(mut a: App) needs { World } fails { Halt, Trouble } {
+    if !a.n.open.is_empty() { a.fix_all("A bug hunt")?; return }
+    if a.n.files.is_empty() || a.n.fi >= a.n.files.len() {
+        if !a.n.files.is_empty() {
+            a.judge()?
+            if !a.n.open.is_empty() { return }
+            a.n.pass += 1
+            a.say(HUB, "pass ${a.n.pass}: ${a.n.real} real bug${s_of(a.n.real)}")
+            if a.n.real == 0 || a.n.pass >= a.cfg.night.passes { a.n.files = []; a.stage("speed"); return }
+        }
+        a.n.files = a.code()
+        a.n.fi = 0
+        a.n.real = 0
+        if a.n.files.is_empty() { a.stage("speed"); return }
+        let hands = a.hands()
+        let _ = a.change(if a.n.pass > 0 { "be a million more users" } else { "be a million users" }, P_USERS, hands)?
+        return
+    }
+    if a.fast() { // reading can be done by several at once
+        let work: Vec<Piece> = []
+        for i in a.n.fi..a.n.files.len() { work.push(Piece { kind: "hunt", title: "tear apart ${a.n.files[i]}", files: [a.n.files[i].clone()], body: p_tear(a.n.files[i]) }) }
+        let p = a.pool(move work, "break")?
+        a.n.fi = a.n.files.len()
+        for x in p { for y in x.issues { a.n.found.push(y.clone()) } }
+        return
+    }
+    let f = a.n.files[a.n.fi].clone()
+    let r = a.ask([INTERN], Ask { title: "tear apart $f", body: p_tear(f), schema: S_REVIEW.clone(), look: true })?
+    a.n.fi += 1
+    if r is .Some((_, d)) { for x in issues_in(d, f) { a.n.found.push(x.clone()) } }
+    if a.n.found.len() >= 10 { a.judge()? }
+}
+/// The intern finds a lot, and some of it isn't true: a senior decides.
+fn App.judge(mut a: App) needs { World } fails { Halt, Trouble } {
+    while !a.n.found.is_empty() {
+        let k = std.num.min(a.n.found.len(), 15)
+        let b = a.n.found.slice(0, k)
+        let r = a.ask([CLAUDE, CODEX, INTERN], Ask { title: "are these $k bugs real?", schema: S_JUDGE.clone(), look: true, body: "The intern says he found these bugs. He's often wrong. Look at the code and decide for each: real or not? For the real ones give the correct fix.\n${list_of(b)}" })?
+        a.n.found = a.n.found.slice(k, a.n.found.len())
+        let real: u64 = 0
+        let who = HUB
+        if r is .Some((w, d)) {
+            who = w
+            for v in jlist(d, "verdicts") {
+                let i = jnum(v, "n")
+                if !jbool(v, "real") || i < 1.0 || i > k.to_f64() { continue }
+                let x = b[i.to_u64() - 1].clone()
+                let fix = line(jstr(v, "fix"), 700)
+                if !fix.is_empty() { x.fix = fix }
+                a.n.open.push(x)
+                real += 1
+            }
+        }
+        a.n.real += real
+        a.say(who, "$real of $k bug${s_of(k)} ${if real == 1 { "is" } else { "are" }} real", INTERN)
+    }
+}
+/// Five runs; the middle one counts. (0, 0) when it doesn't run.
+fn App.timed(mut a: App) -> (u64, u64) needs { World } fails { Halt } {
+    let t: Vec<u64> = []
+    let cmd = a.n.bench.clone()
+    for _ in 0..5 { let r = a.command_(cmd, 90000)?; if !r.ok { return (0, 0) }; t.push(std.num.max(r.took, 1)) }
+    t.sort()
+    (t[2], t[0])
+}
+fn App.do_speed(mut a: App) needs { World } fails { Halt, Trouble } {
+    if a.n.bench.is_empty() || !a.n.green { a.stage("final"); return }
+    if a.n.base == 0 {
+        let (mid, best) = a.timed()?
+        if mid == 0 { a.say(HUB, "the speed test doesn't run, skipping speed"); a.n.bench = ""; return }
+        a.n.base = mid
+        a.n.best = best
+        if a.n.first == 0 { a.n.first = mid }
+        a.say(HUB, "speed test takes $mid ms")
+    }
+    if a.n.sfiles.is_empty() || a.n.sf >= a.n.sfiles.len() {
+        if !a.n.sfiles.is_empty() { if a.n.won == 0 || a.n.laps >= a.cfg.night.passes { a.stage("final"); return }; a.n.laps += 1 }
+        a.n.sfiles = a.code().filter { f => !has_any(std.text.ascii_lower_str(f), ["test", "spec", "bench"]) }
+        a.n.sf = 0
+        a.n.won = 0
+        if a.n.sfiles.is_empty() { a.stage("final"); return }
+    }
+    let f = a.n.sfiles[a.n.sf].clone()
+    a.n.sf += 1
+    let hands = a.hands()
+    let r = a.change("make $f faster", "\"${a.n.bench}\" takes ${a.n.base} ms. Go through $f line by line and make it as fast as it can possibly be without changing what it does: better algorithms first, then less work in hot loops, fewer allocations and copies. Don't touch the speed test or the tests. If nothing here is worth changing, change nothing.", hands)?
+    if !r.ok { return }
+    let _ = a.snap().take("speed")?
+    if a.snap().changed(r.before).is_empty() { return }
+    let (mid, best) = a.timed()?
+    if mid > 0 && mid * 100 < a.n.base * 97 && best < a.n.best {
+        a.say(INTERN, "$f: ${a.n.base} → $mid ms", ALL)
+        a.n.base = mid
+        a.n.best = best
+        a.n.won += 1
+    } else {
+        a.snap().back(r.before)?
+        a.n.undone += 1
+        a.say(HUB, "$f: not measurably faster, taken back")
+    }
+}
+fn App.do_final(mut a: App) needs { World } fails { Halt, Trouble } {
+    if !a.n.open.is_empty() { a.fix_all("The last review")? }
+    if !a.n.looked {
+        let r = a.ask([CLAUDE, CODEX, INTERN], Ask { title: "the last bug hunt", body: P_LAST.clone(), schema: S_REVIEW.clone(), look: true, big: true })?
+        a.n.looked = true
+        if r is .Some((who, d)) { a.n.open = issues_in(d); let k = a.n.open.len(); a.say(who, if k > 0 { "last look: $k thing${s_of(k)}" } else { "last look: it's good" }, INTERN) }
+        return
+    }
+    if !a.late() { a.tenx(CLAUDE)?; a.tenx(CODEX)? }
+    let c = a.test()?
+    let _ = a.snap().take("after the job")?
+    a.s.files = a.snap().changed(a.s.snap)
+    a.n.used += ms() - a.since
+    a.since = 0
+    let p: Vec<str> = [if a.n.peak > 1 { "${a.n.pieces} piece${s_of(a.n.pieces)}, up to ${a.n.peak} at once" } else { "${a.n.i} task${s_of(a.n.i)} built" }, "${a.n.fixed} bug${s_of(a.n.fixed)} fixed"]
+    if a.n.first > 0 && a.n.base < a.n.first { p.push("${(a.n.first - a.n.base) * 100 / a.n.first}% faster") }
+    p.push(if c.none { "no check command" } else if c.ok { "the check passes" } else { "the check does NOT pass" })
+    a.n.stage = "end"
+    a.s.mode = "idle"
+    a.s.ended = true
+    a.s.took = a.n.used
+    a.s.result = if c.ok { "ok" } else { "trouble" }
+    a.s.note = "Finished after ${span(a.n.used)}: ${std.text.join(p, " · ")}."
+    let t = a.s.note.clone()
+    a.n.done.push(t.clone())
+    a.say(HUB, t, YOU)
+    a.ui.bell = true
+}

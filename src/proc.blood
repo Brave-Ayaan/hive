@@ -1,0 +1,170 @@
+/// Finding programs, and running them without ever blocking the window.
+namespace hive
+
+/// A program and the arguments that always come first (a script, for programs that Node runs).
+pub struct Prog { file: str, pre: Vec<str> = Vec.new<str>() }
+
+fn is_file(p: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(p)) is .Ok(s) { s.kind is .File || s.kind is .Symlink } else { false } }
+
+/// npm puts .cmd files on PATH in Windows. Running those passes text through cmd.exe, which mangles quotes, so hive
+/// reads the .cmd and starts the program behind it. Gives the path as written there, and whether Node runs it.
+pub fn shim_target(text: str) -> Option<(str, bool)> {
+    let best: Option<(str, bool)> = .None
+    for part in text.split("\"") {
+        let low = std.text.ascii_lower_str(part)
+        let rest = if low.starts_with("%~dp0") { part[5..part.len()].clone() } else if low.starts_with("%dp0%") { part[5..part.len()].clone() } else { continue }
+        let p = rest.replace("\\", "/")
+        while p.starts_with("/") { p = p[1..p.len()].clone() }
+        let l = std.text.ascii_lower_str(p)
+        if l == "node.exe" || l.ends_with("/node.exe") || p.contains("%") { continue }
+        if l.ends_with(".js") || l.ends_with(".cjs") || l.ends_with(".mjs") { best = .Some((p, true)) } else if l.ends_with(".exe") { best = .Some((p, false)) }
+    }
+    best
+}
+
+fn on_path(e: Env, name: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = std.path.split_paths(e.path)
+    dirs.push(join(join(e.home, ".local"), "bin"))
+    for d in dirs {
+        let dir = d.replace("\"", "")
+        if dir.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
+        if e.win { for x in [".exe", ".cmd"] { let p = join(dir, "$name$x"); if is_file(p) { return .Some(p) } } }
+        else { let p = join(dir, name); if is_file(p) { return .Some(p) } }
+    }
+    .None
+}
+
+pub fn which(e: Env, name: str, given: str = "") -> Option<Prog> needs { std.sys.Fs } {
+    let f = if given.is_empty() { on_path(e, name)? } else if is_file(given) { given.clone() } else { return .None }
+    let low = std.text.ascii_lower_str(f)
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let (rel, js) = shim_target(read(f))?
+        let t = join(std.path.parent_in(std.path.host_flavor(), f) ?? "", rel)
+        if !exists(t) { return .None }
+        return if js { .Some(Prog { file: on_path(e, "node")?, pre: [t] }) } else { .Some(Prog { file: t }) }
+    }
+    if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") { return .Some(Prog { file: on_path(e, "node")?, pre: [f] }) }
+    .Some(Prog { file: f })
+}
+
+/// The program behind an agent, or a pretend one when testing.
+pub fn program(e: Env, c: Cfg, n: u64) -> Option<Prog> needs { std.sys.Fs, std.sys.Process } {
+    if !e.fake.is_empty() {
+        if !e.fake_file.is_empty() { return .Some(Prog { file: on_path(e, "node")?, pre: [e.fake_file.clone(), name_of(n)] }) }
+        return .Some(Prog { file: std.sys.Process.self_path() ?? "", pre: ["__fake", name_of(n)] })
+    }
+    which(e, name_of(n), c.agent(n).path)
+}
+
+fn env_with(e: Env, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in e.vars {
+        let key = v[0..(v.find("=") ?? v.len())].clone()
+        let gone = false
+        for x in extra { if x.starts_with("$key=") { gone = true } }
+        if !gone { out.push(v.clone()) }
+    }
+    for x in extra { out.push(x.clone()) }
+    out
+}
+
+pub fn command(e: Env, p: Prog, args: Vec<str>, cwd: str, extra: Vec<str> = Vec.new<str>()) -> std.sys.Command {
+    let c = std.sys.command(p.file)
+    for a in p.pre { c.args.push(a.clone()) }
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    c.env = .Some(env_with(e, extra))
+    c
+}
+
+/// Runs something short and waits for it. For git and the like, never for agents.
+pub struct Ran { code: i64, out: str = "", err: str = "" }
+pub fn code_of(x: std.sys.Exit) -> i64 { match x { .Code { code } => code.to_i64(), .Signal { number } => 128 + number.to_i64(), .Unknown => 0 - 1 } }
+pub fn run(cmd: std.sys.Command) -> Ran needs { std.sys.Process } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => Ran { code: code_of(o.status), out: o.stdout.clone(), err: o.stderr.clone() }
+        .Err(x) => Ran { code: 0 - 1, err: "$x" }
+    }
+}
+
+/// A program that's running. It must be ended with `end`: Blood won't compile a program that forgets one.
+pub linear struct Kid {
+    io: std.sys.IoChild
+    line: std.bytes.Bytes
+    at: u64 = 0
+    err: std.bytes.Bytes
+    exit: Option<i64> = .None
+    gone: u64 = 0
+    due: u64
+    pub why: str = ""
+    pub done: bool = false
+}
+
+/// `input` goes to its stdin. `keep` leaves stdin open, for a conversation. Its number goes into the file `mark`
+/// before it gets its input, so if hive is killed right here, a program nobody knows about has nothing to do.
+pub fn Kid.start(cmd: std.sys.Command, input: str, limit: u64, keep: bool = false, mark: str = "") -> Kid needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if !mark.is_empty() { append(mark, "${io.pid()}\n") }
+    let _ = try io.write_all(std.bytes.of_str(input))
+    if !keep { io.close_stdin() }
+    Kid { io: move io, line: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), due: ms() + limit }
+}
+
+/// Takes what has arrived. Whole lines go into `out`; true once it's over. Never waits.
+pub fn Kid.poll(mut k: Kid, mut out: Vec<str>) -> bool needs { std.sys.Clock } {
+    if k.done { return true }
+    let eof = false
+    for _ in 0..64 {
+        match try k.io.read_stdout_within(mut k.line, 0) {
+            .Ok(n) => { if n == 0 { eof = true; break } }
+            .Err(e) => { if !(e.kind is .TimedOut) { eof = true }; break }
+        }
+    }
+    let _ = try k.io.read_stderr_within(mut k.err, 0)
+    if k.err.len() > 65536 { let t = tail(k.err.clone().into_str_lossy(), 16384); k.err.clear(); k.err.push_str(t) }
+    let from: u64 = 0
+    while k.at < k.line.len() {
+        if k.line.view_of()[k.at] == 10 {
+            let end = if k.at > from && k.line.view_of()[k.at - 1] == 13 { k.at - 1 } else { k.at }
+            out.push(std.text.from_utf8_lossy(k.line.view_of()[from..end].to_vec()))
+            from = k.at + 1
+        }
+        k.at += 1
+    }
+    if from > 0 {
+        let rest = k.line.view_of()[from..k.line.len()].to_vec()
+        k.line.clear()
+        k.line.push_bytes(rest)
+        k.at = k.line.len()
+    }
+    if k.exit.is_none() {
+        if (try k.io.try_wait()) is .Ok(x) { if x is .Some(v) { k.exit = .Some(code_of(v)); k.gone = ms() } }
+    }
+    // a grandchild can keep the pipes open after the program itself has gone: don't wait for it for ever
+    if k.exit.is_some() && (eof || ms() > k.gone + 3000) { k.finish(mut out); return true }
+    if eof && k.exit.is_none() && k.gone == 0 { k.gone = ms() }
+    if ms() > k.due { k.why = "timeout"; k.finish(mut out); return true }
+    false
+}
+fn Kid.finish(mut k: Kid, mut out: Vec<str>) {
+    if k.line.len() > 0 { out.push(k.line.clone().into_str_lossy()); k.line.clear() }
+    k.done = true
+}
+pub fn Kid.say(mut k: Kid, text: str) { let _ = try k.io.write_all(std.bytes.of_str(text)) }
+pub fn Kid.code(k: Kid) -> i64 { k.exit.unwrap_or(0 - 1) }
+pub fn Kid.errors(k: Kid) -> str { clean(k.err.clone().into_str_lossy()).trim() }
+/// Ends it and everything it started.
+pub fn Kid.end(move k: Kid) needs { std.sys.Process } {
+    let Kid { io, .. } = move k
+    std.sys.IoChild.abort(move io)
+}
+
+test "starts the program behind an npm .cmd file directly" {
+    let (p, js) = shim_target("@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@x\\y\\bin\\y.js\" %*\r\n") ?? ("", false)
+    assert p == "node_modules/@x/y/bin/y.js" && js
+    let (q, exe) = shim_target("\"%dp0%\\node_modules\\y\\y.exe\"   %*\r\n") ?? ("", true)
+    assert q == "node_modules/y/y.exe" && !exe
+    let (r, _) = shim_target("@\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\y\\y.js\" %*") ?? ("", false)
+    assert r == "node_modules/y/y.js"
+    assert shim_target("@echo hi").is_none()
+}

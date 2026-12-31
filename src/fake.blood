@@ -1,0 +1,67 @@
+/// Pretend agents, for `hive selftest`: they behave like the real programs on the outside and cost nothing.
+namespace hive
+
+fn put(f: str, t: str) needs { std.sys.Fs, std.sys.Clock } { let _ = write(f, t) }
+fn done(summary: str, status: str = "done", parts: str = "") -> str { "{\"status\":\"$status\",\"summary\":\"$summary\",\"files\":[],\"parts\":[$parts]}" }
+fn issue(f: str) -> str { "{\"file\":\"$f\",\"problem\":\"wrong\",\"fix\":\"mend it\",\"severity\":\"low\"}" }
+fn num_after(s: str, word: str) -> u64 {
+    let at = s.find(word) catch { NotFound { .. } => return 0 }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s[at + word.len()..s.len()]) { if std.text.is_ascii_digit(b) { n = n * 10 + (b - 48).to_u64() } else { break } }
+    n
+}
+
+/// The pretend app: its check fails while a file says BAD, its speed test takes as long as src/slow.js says.
+pub fn fake_check() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    for f in tree(".", 300) { if f.starts_with("src/") && read(f).contains("BAD") { let _ = try std.sys.Stdio.write_out("bad file: $f\n"); return 1 } }
+    0
+}
+pub fn fake_bench() -> u8 needs { std.sys.Fs, std.sys.Clock } { std.time.sleep(std.time.millis(num_after(read("src/slow.js"), "slow=").to_i64())); 0 }
+
+pub fn fake_agent(name: str, args: Vec<str>, me: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new())
+    let job = ""
+    let ls = input.lines()
+    for i in 1..ls.len() { if ls[i - 1] == "---" && ls[i].starts_with("# ") && !ls[i].starts_with("# HANDOFF") { job = ls[i][2..ls[i].len()].clone() } }
+    std.time.sleep(std.time.millis((std.num.parse_u64(std.sys.Env.var("HIVE_FAKE_MS") ?? "120") ?? 120).to_i64()))
+    let root = std.sys.Env.var("HIVE_FAKE_ROOT") ?? "."
+    let at_root = exists(".hive")
+    append(join(join(root, ".hive"), "jobs.txt"), "$name|$job|${if at_root { "root" } else { "copy" }}\n")
+    let night = (std.sys.Env.var("HIVE_FAKE") ?? "") == "night"
+    let k = num_after(job, "piece ")
+    let look = job.starts_with("look") || job.starts_with("hunt")
+    let d = if job.contains("quick change") {
+        if input.contains("huge") { done("", "too_big") } else { put("src/blue.js", "blue\n"); done("the button is blue") }
+    } else if job.contains("design") {
+        let t = "{\"title\":\"set up\",\"files\":[],\"needs\":[],\"do\":\"set it up\"}"
+        for i in 1..=(if night { 2u64 } else { 12u64 }) { t.push(",{\"title\":\"piece $i\",\"files\":[\"src/${if i > 10 { "both" } else { "p$i" }}.js\"],\"needs\":[${if i == 6 { "3" } else { "" }}],\"do\":\"write it\"}") }
+        let q = me.replace("\\", "\\\\")
+        "{\"spec\":\"Parts.\",\"facts\":[\"plain JavaScript\"],\"check\":\"\\\"$q\\\" __check\",\"bench\":\"${if night { "\\\"$q\\\" __bench" } else { "" }}\",\"run\":\"node app.js\",\"tasks\":[$t]}"
+    } else if job.ends_with("set up") { put("src/both.js", "// both\n"); if night { put("src/slow.js", "slow=600\n") }; done("ready") }
+    else if k == 3 && !at_root && input.contains("status \"split\"") { done("", "split", "{\"title\":\"half a\",\"files\":[\"src/a.js\"],\"do\":\"a\"},{\"title\":\"half b\",\"files\":[\"src/b.js\"],\"do\":\"b\"}") }
+    else if job.ends_with("half a") || job.ends_with("half b") { put("src/${tail(job, 1)}.js", "1\n"); done("half") }
+    else if k > 10 && !look { append("src/both.js", "// from $k\n"); done("added a line") }
+    else if k > 0 && !look { put("src/p$k.js", if k == 7 && !at_root { "BAD\n" } else { "// $k\n" }); done("wrote it") }
+    else if job == "fix the failing check" { done("no idea", "failed") }
+    else if job.contains("fit together") { if exists("src/fix.txt") { "{\"summary\":\"\",\"issues\":[]}" } else { "{\"summary\":\"\",\"issues\":[${issue("src/p1.js")},${issue("src/p2.js")}]}" } }
+    else if job.starts_with("fix #") { let f = "src/p${num_after(job, "src/p")}.js"; append(f, "// fixed\n"); put("src/fix.txt", "x"); done("fixed") }
+    else if job.contains("code review") { if exists("src/reviewed.js") { "{\"summary\":\"\",\"issues\":[]}" } else { "{\"summary\":\"\",\"issues\":[${issue("src/p1.js")}]}" } }
+    else if job.starts_with("fix ") { put("src/reviewed.js", "// ok\n"); done("fixed") }
+    else if job == "the 10x fix" { if name == "claude" { put("src/tenx.js", "// 10x\n"); done("made it ten times better") } else { put("src/tenx.js", "BAD\n"); done("tried something bold") } }
+    else if job.contains("tear apart src/p1.js") && !exists("src/hunted.js") { "{\"summary\":\"\",\"issues\":[${issue("src/p1.js")},${issue("src/p2.js")}]}" }
+    else if job.contains("bugs real") || job.contains("bug real") { "{\"verdicts\":[{\"n\":1,\"real\":${if exists("src/hunted.js") { "false" } else { "true" }},\"fix\":\"do x\"},{\"n\":2,\"real\":false,\"fix\":\"\"},{\"n\":99,\"real\":true,\"fix\":\"\"}]}" }
+    else if job == "make src/slow.js faster" { if num_after(read("src/slow.js"), "slow=") > 50 { put("src/slow.js", "slow=30\n") }; done("faster") }
+    else if job.starts_with("make ") { append(job.replace("make ", "").replace(" faster", ""), "// pointless\n"); done("tried") }
+    else if job.contains("polish") && job.contains("p1.js") && !read("src/p1.js").contains("polished") { append("src/p1.js", "// polished\n"); done("nicer") }
+    else if look || job.contains("hunt") || job.contains("tear") { "{\"summary\":\"\",\"issues\":[]}" } else { done("fine as it is") }
+    if job.starts_with("fix 1 bug") && night && read(join(root, ".hive/jobs.txt")).contains("bugs real") { put("src/hunted.js", "// ok\n") }
+    let q = std.json.encode(d)
+    let out = if name == "claude" {
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Write\",\"input\":{\"file_path\":\"src/x.js\"}}]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":$q,\"structured_output\":$d,\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}\n"
+    } else if name == "codex" {
+        for i in 1..args.len() { if args[i - 1] == "-o" { put(args[i], d) } }
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":90,\"output_tokens\":10}}\n"
+    } else { "{\"type\":\"text\",\"part\":{\"text\":${std.json.encode("Sure!\n```json\n$d\n```")}}}\n{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"input\":50,\"output\":5}}}\n" }
+    let _ = try std.sys.Stdio.write_out(out)
+    0
+}

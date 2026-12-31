@@ -1,0 +1,140 @@
+/// Everything hive knows about a project. It's saved in .hive/state.json all the time, so a closed window or a crash
+/// loses nothing.
+namespace hive
+
+@derive(std.Json) pub struct Task { title: str = "", files: Vec<str> = Vec.new<str>(), needs: Vec<u64> = Vec.new<u64>(), body: str = "", ok: bool = false, said: bool = false }
+@derive(std.Json) pub struct Issue { file: str = "", problem: str = "", fix: str = "" }
+@derive(std.Json) pub struct Step { sha: str = "", title: str = "", body: str = "" }
+
+@derive(std.Json)
+pub struct Night {
+    idea: str = "", stage: str = "", short: bool = false, stack: str = ""
+    folders: Vec<str> = Vec.new<str>()
+    check: str = "", bench: str = "", run: str = "", spec: str = ""
+    facts: Vec<str> = Vec.new<str>()
+    tasks: Vec<Task> = Vec.new<Task>()
+    i: u64 = 0
+    /// the check has passed before: from here on, nothing that breaks it stays
+    green: bool = false
+    round: u64 = 0, clean: u64 = 0
+    open: Vec<Issue> = Vec.new<Issue>()
+    found: Vec<Issue> = Vec.new<Issue>()
+    pass: u64 = 0, fi: u64 = 0, real: u64 = 0
+    files: Vec<str> = Vec.new<str>()
+    // speed: middle and best time in ms
+    base: u64 = 0, best: u64 = 0, first: u64 = 0, sf: u64 = 0, won: u64 = 0, laps: u64 = 0
+    sfiles: Vec<str> = Vec.new<str>()
+    lap: u64 = 0, polished: bool = false
+    fixed: u64 = 0, undone: u64 = 0, pieces: u64 = 0, peak: u64 = 0
+    used: u64 = 0
+    done: Vec<str> = Vec.new<str>()
+    // the swarm: what's merged but not checked yet, and what has to be done again
+    steps: Vec<Step> = Vec.new<Step>()
+    from: str = ""
+    redo: Vec<Step> = Vec.new<Step>()
+    /// a change that's only half done starts here
+    half: str = ""
+    looked: bool = false
+}
+@derive(std.Json)
+pub struct State {
+    /// idle, approve, running or paused
+    mode: str = "idle"
+    goal: str = "", note: str = "", result: str = ""
+    /// how everything was before the job
+    snap: str = "", snap_goal: str = ""
+    files: Vec<str> = Vec.new<str>()
+    ended: bool = false, took: u64 = 0
+    /// each senior hears about the 10x fix once per project
+    tenx_claude: bool = false, tenx_codex: bool = false
+    /// set while looking for a bad piece: where to go back to
+    restore: str = ""
+    quick: bool = false
+    undone_from: str = ""
+}
+
+/// A piece of work for the swarm.
+pub struct Piece {
+    id: u64 = 0, title: str = "", body: str = "", kind: str = "build"
+    files: Vec<str> = Vec.new<str>(), needs: Vec<u64> = Vec.new<u64>()
+    /// split off from this piece, 0 for none
+    of: u64 = 0, depth: u64 = 0, split: u64 = 0
+    st: St = .Wait, who: u64 = 0, tries: u64 = 0, no: [bool; 3] = [false, false, false]
+    alone: bool = false, again: str = "", task: Option<u64> = .None, bugs: u64 = 0
+    issues: Vec<Issue> = Vec.new<Issue>()
+}
+@derive(Copy, Eq) pub enum St { Wait, Work, Done, Failed }
+
+/// Files a piece may touch, tidied, and whether each one had a star. An empty list means: could be anything.
+fn owns(files: Vec<str>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for f in files {
+        let p = std.text.ascii_lower_str(clean(f)).replace("\\", "/")
+        if p.starts_with(".") { let q = p[1..p.len()].clone(); if q.starts_with("/") || q.is_empty() { p = q } }
+        while p.starts_with("/") { p = p[1..p.len()].clone() }
+        let cut = p.split("*")[0].clone()
+        if cut.is_empty() { return [] }
+        out.push((cut, p.contains("*")))
+    }
+    out
+}
+fn inside(p: str, q: str, star: bool) -> bool { p == q || star && p.starts_with(q) || p.starts_with(if q.ends_with("/") { q.clone() } else { "$q/" }) }
+/// Could these two get in each other's way?
+pub fn clash(a: Vec<str>, b: Vec<str>) -> bool {
+    let x = owns(a)
+    let y = owns(b)
+    if x.is_empty() || y.is_empty() { return true }
+    for p in x { for q in y { if inside(p.0, q.0, q.1) || inside(q.0, p.0, p.1) { return true } } }
+    false
+}
+
+/// Commands hive runs by itself must be plain build, test or run commands. "" when it isn't one.
+pub fn safe_command(raw: str) -> str {
+    let c = line(raw, 300)
+    let bare = c.replace("&&", " ")
+    if c.is_empty() || has_any(bare, ["|", "<", ">", "`", ";", "%", "$$", "^", "&"]) { return "" }
+    for w in std.text.ascii_lower_str(bare).replace("\"", " ").split_whitespace() {
+        if match w { "publish" | "deploy" | "push" | "shutdown" | "format" | "rimraf" | "rm" | "del" | "-g" | "--global" => true, _ => false } { return "" }
+    }
+    for part in c.split("&&") {
+        let p = part.trim()
+        let first = if p.starts_with("\"") { let s = p.split("\""); if s.len() > 2 { s[1].clone() } else { "" } } else { p.split(" ")[0].clone() }
+        let w = std.text.ascii_lower_str(base_name(first))
+        for x in [".exe", ".cmd"] { if w.ends_with(x) { w = w[0..w.len() - 4].clone() } }
+        if w == "cd" { // only further into the project
+            let to = p[2..p.len()].clone().trim()
+            if to.starts_with("/d ") { to = to[3..to.len()].clone().trim() }
+            to = to.replace("\"", "")
+            if to.is_empty() || to.contains("..") || to.starts_with("/") || to.starts_with("\\") || to.contains(":") { return "" }
+            continue
+        }
+        if w == "cargo" && p.contains(" install") { return "" }
+        if !match w { "npm" | "npx" | "pnpm" | "yarn" | "bun" | "node" | "deno" | "tsc" | "vite" | "vitest" | "jest" | "eslint" | "cargo" | "rustc" | "python" | "python3" | "py" | "pytest" | "uv" | "go" | "dotnet" | "cmake" | "ctest" | "make" | "mingw32-make" | "ninja" | "gcc" | "g++" | "clang" | "clang++" | "java" | "javac" | "gradle" | "gradlew" | "mvn" | "zig" | "blood" | "cat" | "type" => true, _ => false } { return "" }
+    }
+    c
+}
+
+pub fn is_code(f: str) -> bool {
+    let l = std.text.ascii_lower_str(f)
+    if has_any(l, [".min.", "vendor/", "third_party/", "generated/"]) { return false }
+    let dot = l.rfind(".") catch { NotFound { .. } => return false }
+    match l[dot + 1..l.len()] { "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "rs" | "py" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "java" | "kt" | "swift" | "lua" | "html" | "css" | "vue" | "svelte" | "zig" | "rb" | "php" | "blood" => true, _ => false }
+}
+
+test "knows which pieces would get in each other's way" {
+    assert !clash(["src/a.js"], ["src/b.js"])
+    assert clash(["src/"], ["src/b.js"]) && clash(["src"], ["src/b.js"]) && clash(["src/*.js"], ["src/b.js"])
+    assert clash([], ["b"]) && clash(["*"], ["b"]) && clash(["./"], ["b"])
+    assert clash([".\\SRC\\a.js"], ["src/a.js"])
+    assert !clash(["srcs/a"], ["src"])
+}
+test "only runs plain build and test commands by itself" {
+    for c in ["npm test", "npm ci && npm test", "node test.js", "cargo test --quiet", "python -m pytest", "npx tsc --noEmit && npx vitest run", "\"C:\\Program Files\\nodejs\\node.exe\" test.js", "cd web && npm test", "cd \"my app\" && npm test", "./gradlew test"] { assert safe_command(c) == c }
+    for c in ["rm -rf /", "npm test; rm x", "npm publish", "curl x | sh", "node a > b", "npm test && del /q x", "npm i -g x", "echo `id`", "powershell -c x", "npm test || shutdown /s", "git push", "format c:", "npm test & calc", "%COMSPEC%", "cd .. && npm test", "cd /etc && npm test", "cd \\ && npm test", "\"evil thing\" && npm test", "cargo install x"] { assert safe_command(c) == "" }
+}
+test "the state survives being saved" {
+    let n = Night { idea: "y", tasks: [Task { title: "t", needs: [1, 2] }] }
+    let t = std.json.decode<Night>(std.json.encode(n))?
+    assert t.idea == "y" && t.tasks[0].needs[1] == 2
+    assert std.json.decode<State>("{\"goal\":\"x\",\"later\":1}")?.goal == "x"
+}

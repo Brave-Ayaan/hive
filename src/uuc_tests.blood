@@ -1,0 +1,48 @@
+namespace hive
+
+test "UUC finds a known answer in logs of Claude Code and Codex" {
+    provide { std.sys.Host } {
+        // Claude's 5-hour limit is 10M units and a line costs 500; Codex's is 2M and a line costs 250
+        let e = Env.read()
+        e.home = "/tmp/hive uuc ${std.sys.Process.pid()}"
+        e.conf = join(e.home, "conf")
+        let now = ms()
+        let l = ""
+        for i in 0..300u64 {
+            let t = std.time.format_rfc3339(std.time.Timestamp { ns: ((now - 3600000 + i * 1000) * 1000000).to_i64() })
+            let head = "{\"type\":\"assistant\",\"timestamp\":\"$t\",\"message\":{\"id\":\"m$i\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":1000},\"content\":["
+            l.push("$head{\"type\":\"tool_use\",\"name\":\"Write\",\"input\":{\"content\":\"${"x\\n".repeat(20)}\"}}]}}\n$head{\"type\":\"text\",\"text\":\"hi\"}]}}\n")
+        }
+        let k = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n"
+        for i in 1..=100u64 {
+            let t = std.time.format_rfc3339(std.time.Timestamp { ns: ((now - 3600000 + i * 1000) * 1000000).to_i64() })
+            k.push("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"input\":\"*** Begin Patch\\n*** Add File: a\\n${"+l\\n".repeat(16)}*** End Patch\"}}\n")
+            let count = "{\"timestamp\":\"$t\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"t\":$i},\"last_token_usage\":{\"input_tokens\":3000,\"cached_input_tokens\":0,\"output_tokens\":200}}}}\n"
+            k.push(count)
+            k.push(count)
+        }
+        assert write(join(e.home, ".claude/projects/p/a.jsonl"), l)
+        assert write(join(e.home, ".claude/projects/p/copy.jsonl"), "${head(l, 20000)}\n{broken")
+        assert write(join(e.home, ".codex/sessions/2026/12/31/r.jsonl"), k)
+        let u = Uuc {}
+        let c = Cfg {}
+        let five = now + 4 * 3600000
+        u.refresh(e, c, [[Window { percent: 30.0, reset: five, mins: 300 }], [Window { percent: 20.0, reset: five, mins: 300 }, Window { percent: 5.0, reset: now + 432000000, mins: 10080 }]])
+        assert u.say(CLAUDE, now) == "about 14,000 UUC (70% of the 5-hour limit left, resets in 4h 0m)"
+        assert u.say(CODEX, now).starts_with("about 6,400 UUC (80%")
+        assert about(u.total ?? 0.0) == 20000
+        // a fresh window: it remembers the size
+        u.refresh(e, c, [[Window { percent: 1.0, reset: now + 9 * 3600000, mins: 300 }], []])
+        assert u.say(CLAUDE, now).starts_with("about 20,000 UUC (99%")
+        assert u.table(c).len() == 5
+        std.sys.Fs.remove_tree(e.home)?
+    }
+}
+test "reads what the agents say about their usage" {
+    let w = usage_in(CLAUDE, "{\"type\":\"control_response\",\"response\":{\"request_id\":\"u\",\"response\":{\"rate_limits\":{\"five_hour\":{\"utilization\":42.5,\"resets_at\":\"2027-01-01T00:00:00Z\"},\"seven_day\":null}}}}") ?? []
+    assert w.len() == 1 && w[0].percent == 42.5 && w[0].reset == 1798761600000
+    let x = usage_in(CODEX, "{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":7,\"resetsAt\":1798761600,\"windowDurationMins\":300},\"secondary\":null}}}") ?? []
+    assert x.len() == 1 && x[0].percent == 7.0 && x[0].reset == 1798761600000
+    let m = models_in("{\"id\":3,\"result\":{\"data\":[{\"id\":\"big\",\"isDefault\":true,\"description\":\"the flagship\"},{\"id\":\"mid\",\"description\":\"Your everyday model\"},{\"id\":\"small\",\"description\":\"Fast and affordable\"}]}}") ?? []
+    assert std.text.join(m, ",") == "mid,small,"
+}

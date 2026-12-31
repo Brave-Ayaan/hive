@@ -1,0 +1,390 @@
+/// The hub: no AI, no tokens. It hands out the work, merges it, runs the tests and takes back what breaks the app.
+///
+/// hive runs on one thread. Whoever waits for something calls `tick`, which keeps the window alive and the gate moving,
+/// so an agent, a test run and the slider never block each other.
+namespace hive
+
+@derive(Copy, Eq) pub enum Kind { Note, Job, End, Bad }
+pub struct Row { text: str, kind: Kind, t: u64, took: u64 = 0, now: str = "" }
+pub struct Msg { from: u64, to: u64, text: str }
+/// `to` for everyone, and for nobody in particular
+pub const ALL: u64 = 5
+pub const NOBODY: u64 = 9
+pub const YOU: u64 = 4
+/// Why an agent sits out, and until when. `why` is "" when he doesn't.
+pub struct Bench { why: str = "", until: u64 = 0 }
+pub struct Use { at: u64 = 0, known: bool = false, w: Vec<Window> = Vec.new<Window>() }
+pub struct Swarm { p: Vec<Piece> = Vec.new<Piece>(), label: str = "", start: u64 = 0, live: bool = false, peak: u64 = 0 }
+
+pub linear struct App {
+    env: Env
+    cfg: Cfg
+    ui: Ui
+    /// the open project, "" for none
+    root: str = ""
+    dir: str = ""
+    s: State = State {}
+    /// the job; stage "" is none, "end" is a finished one
+    n: Night = Night {}
+    snaps: Vec<Snaps>
+    panes: [Vec<Row>; 3]
+    feed: Vec<Msg>
+    act: [str; 4] = ["", "", "", ""]
+    bench: [Bench; 3]
+    uses: [Use; 3]
+    has: [bool; 3] = [false, false, false]
+    uuc: Uuc
+    models: Vec<str>
+    models_known: bool = false
+    gate: Gate
+    key: str = ""
+    queue: Vec<str>
+    sw: Swarm
+    hunt: str = ""
+    hits: u64 = 0
+    /// pause what's running
+    stop: bool = false
+    quit: bool = false
+    id: u64 = 0
+    beat: u64 = 0
+    since: u64 = 0
+    /// `hive run`: print the news instead of drawing
+    plain: bool = false
+}
+
+/// How full the fullest limit is.
+pub fn fullest(w: Vec<Window>) -> Option<Window> {
+    let best: Option<Window> = .None
+    for x in w { if best is .Some(b) { if x.percent > b.percent { best = .Some(x) } } else { best = .Some(x) } }
+    best
+}
+
+
+pub fn needs_wait(s: State) -> bool { s.mode == "running" }
+fn check(a: App) fails { Halt } { if a.stop || a.quit { fail Halt {} } }
+pub fn App.fast(a: App) -> bool { a.cfg.speed != "low" }
+pub fn App.lv(a: App) -> Level { level(level_index(a.cfg.speed) ?? 0) }
+pub fn App.busy(a: App) -> bool { a.n.stage != "" && a.n.stage != "end" }
+
+// ── the project ──
+pub fn App.save(mut a: App) needs { World } {
+    if a.root.is_empty() { return }
+    let _ = write(join(a.dir, "state.json"), std.json.encode(a.s))
+    let _ = write(join(a.dir, "job.json"), std.json.encode(a.n))
+    a.ui.dirty = true
+}
+/// The bus: every message between agents, one JSON line each, and the feed in the window.
+pub fn App.say(mut a: App, from: u64, text: str, to: u64 = NOBODY) needs { World } {
+    let t = line(text, 400)
+    if !a.dir.is_empty() { append(join(a.dir, "bus.jsonl"), "{\"t\":${ms()},\"from\":$from,\"to\":$to,\"text\":${std.json.encode(t)}}\n") }
+    if a.plain { let _ = try std.sys.Stdio.write_out("${who_line(from, to)}  $t\n") }
+    a.feed.push(Msg { from, to, text: t })
+    if a.feed.len() > 300 { let _ = try a.feed.remove(0) }
+    a.ui.dirty = true
+}
+pub fn who_line(from: u64, to: u64) -> str { if to == NOBODY { label(from) } else if to == ALL { "${label(from)} → all" } else { "${label(from)} → ${label(to)}" } }
+
+/// A line in someone's pane. "#3 …" belongs to piece 3 and keeps to one line that changes as it goes.
+pub fn App.out(mut a: App, who: u64, text: str, kind: Kind = .Note) needs { World } {
+    if who > INTERN { return }
+    let t = line(text, 300)
+    let id = if t.starts_with("#") { let e = t.find(" ") ?? 0; t[0..e].clone() } else { "" }
+    let job: Option<u64> = .None
+    if kind != .Job {
+        let i = a.panes[who].len()
+        while i > 0 { i -= 1; if a.panes[who][i].kind == .Job && a.panes[who][i].text.starts_with(if id.is_empty() { "" } else { "$id " }) { job = .Some(i); break } }
+    }
+    a.ui.dirty = true
+    if !id.is_empty() {
+        if job is .Some(j) {
+            let rest = t[id.len()..t.len()].clone().trim()
+            if kind == .Note { a.panes[who][j].now = rest; return }
+            a.panes[who][j].kind = kind
+            a.panes[who][j].now = if kind == .End && match rest { "done" | "wrote it" | "ok" => true, _ => false } { "" } else { rest }
+            a.panes[who][j].took = ms() - a.panes[who][j].t
+            return
+        }
+    }
+    let took = if job is .Some(j) { if kind == .End { ms() - a.panes[who][j].t } else { 0 } } else { 0 }
+    a.panes[who].push(Row { text: t, kind, t: ms(), took })
+    if a.panes[who].len() > 400 { let _ = try a.panes[who].remove(0) }
+}
+
+pub fn App.usable(mut a: App, who: u64) -> bool needs { World } {
+    if !a.bench[who].why.is_empty() && a.bench[who].until > 0 && ms() > a.bench[who].until { a.bench[who] = Bench {} }
+    a.has[who] && a.cfg.agent(who).on && a.bench[who].why.is_empty()
+}
+fn App.no_agents(a: App) -> str {
+    let out: Vec<str> = []
+    for w in 0..3u64 { out.push("${label(w)} ${if !a.cfg.agent(w).on { "is off" } else if !a.has[w] { "isn't installed" } else if a.bench[w].why.is_empty() { "didn't manage" } else { "is ${a.bench[w].why}" }}") }
+    "Nobody can go on: ${std.text.join(out, ", ")}. Enter tries again."
+}
+/// The project's files, folders last, without what tools make.
+pub fn tree(root: str, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(root, "", 0, most, mut out)
+    out
+}
+fn walk(dir: str, rel: str, depth: u64, most: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>()
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    for e in all { if e.kind is .File && out.len() < most { out.push("$rel${e.name}") } }
+    for e in all {
+        if !(e.kind is .Dir) || out.len() >= most || depth >= 6 { continue }
+        if match std.text.ascii_lower_str(e.name) { ".git" | ".hive" | "node_modules" | "target" | "dist" | "build" | ".venv" | "__pycache__" | ".next" | ".cache" | ".idea" | ".vs" => true, _ => false } { continue }
+        walk(join(dir, e.name), "$rel${e.name}/", depth + 1, most, mut out)
+    }
+}
+pub fn App.tree(a: App, most: u64 = 120) -> str needs { World } {
+    let t = tree(a.root, most)
+    if t.is_empty() { "(empty folder)" } else if t.len() >= most { "${std.text.join(t, "\n")}\n(more files not listed)" } else { std.text.join(t, "\n") }
+}
+pub fn App.code(a: App) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for f in tree(a.root, 400) {
+        if !is_code(f) || out.len() >= 120 { continue }
+        if (try std.sys.Fs.stat(join(a.root, f))) is .Ok(s) { if s.len < 80000 { out.push(f.clone()) } }
+    }
+    out
+}
+
+// ── waiting ──
+/// Keeps everything alive for up to `wait` ms: the gate, the lock file, plans from /hive, the keyboard, the picture.
+pub fn App.tick(mut a: App, wait: u64) needs { World } {
+    if a.gate.port != 0 { a.gate.pump(a.env, a.key, join(a.dir, "tmp")) }
+    let now = ms()
+    if now - a.beat > 1000 {
+        a.beat = now
+        if !a.root.is_empty() {
+            let _ = try std.sys.Fs.write(join(a.dir, "hub.lock"), std.bytes.of_str("${std.sys.Process.pid()}"))
+            a.inbox()
+        }
+        if a.s.mode == "running" { keep_awake(true) }
+    }
+    if a.ui.on() { a.window(wait) } else { std.time.sleep(std.time.millis(wait.to_i64())) }
+}
+fn App.nap(mut a: App, t: u64) needs { World } fails { Halt } {
+    let end = ms() + t
+    while ms() < end { check(a)?; a.tick(50) }
+}
+/// Plans written by /hive inside a normal Claude Code session.
+fn App.inbox(mut a: App) needs { World } {
+    let box = join(a.dir, "inbox")
+    for f in std.sys.Fs.list(box) ?? Vec.new<std.sys.DirEntry>() {
+        if !f.name.ends_with(".json") { continue }
+        let p = join(box, f.name)
+        let v = parse_json(read(p)) ?? std.json.Value.Null
+        remove(p)
+        let goal = clip(jstr(v, "goal"), 12000)
+        if !goal.is_empty() { a.queue.push(goal.clone()); a.say(HUB, "from Claude Code: ${line(goal, 80)}") }
+    }
+}
+
+// ── commands the hub runs itself ──
+pub struct Tried { ok: bool, none: bool = false, took: u64 = 0, out: str = "", why: str = "" }
+pub fn App.command_(mut a: App, cmd: str, limit: u64) -> Tried needs { World } fails { Halt } {
+    a.act[HUB] = if a.hunt.is_empty() { "running $cmd" } else { a.hunt.clone() }
+    let t = ms()
+    let c = std.sys.shell_command(cmd)
+    c.cwd = a.root.clone()
+    c.env = .Some(a.env.vars.clone())
+    let out: Vec<str> = []
+    let k = Kid.start(c, "", limit) catch { std.sys.IoError { .. } => return Tried { ok: false, out: "can't start $cmd" } }
+    while !k.poll(mut out) && !a.stop && !a.quit { a.tick(15) }
+    let ok = k.done && k.why.is_empty() && k.code() == 0
+    let why = k.why.clone()
+    let err = k.errors()
+    k.end()
+    a.act[HUB] = ""
+    check(a)?
+    Tried { ok, took: ms() - t, out: tail("${clean(std.text.join(out, "\n"))}\n$err".trim(), 3500), why }
+}
+pub fn App.test(mut a: App) -> Tried needs { World } fails { Halt } {
+    if a.n.check.is_empty() { return Tried { ok: true, none: true } }
+    let c = a.n.check.clone()
+    let r = a.command_(c, 600000)?
+    a.say(HUB, if r.ok { "the check passes" } else { "the check fails" })
+    r
+}
+
+// ── usage ──
+pub fn App.usage(mut a: App, who: u64) needs { World } {
+    a.uses[who].at = ms()
+    if !a.env.fake.is_empty() {
+        let used = std.num.parse_f64(std.sys.Env.var("HIVE_FAKE_USED") ?? "12") ?? 12.0
+        a.uses[who].w = if who == CLAUDE { [Window { percent: used, reset: ms() + 3600000, mins: 300 }] } else { [Window { percent: 20.0, reset: ms() + 9000000, mins: 300 }] }
+        a.uses[who].known = true
+        a.count()
+        return
+    }
+    let .Some(p) = program(a.env, a.cfg, who) else { return }
+    let (args, say) = usage_ask(who)
+    let k = Kid.start(command(a.env, p, args, a.env.tmp), say, 30000, true) catch { std.sys.IoError { .. } => return }
+    let got = false
+    let over = false
+    while !over && !a.stop && !a.quit {
+        let out: Vec<str> = []
+        over = k.poll(mut out)
+        for l in out {
+            if usage_in(who, l) is .Some(w) { a.uses[who].w = w.clone(); a.uses[who].known = !w.is_empty(); got = true }
+            if who == CODEX { if models_in(l) is .Some(m) { a.models = m.clone(); a.models_known = true } }
+        }
+        if got && (who == CLAUDE || a.models_known) { break }
+        a.tick(20)
+    }
+    k.end()
+    a.count()
+}
+pub fn App.count(mut a: App) needs { World } { a.uuc.refresh(a.env, a.cfg, [a.uses[0].w.clone(), a.uses[1].w.clone()]); a.ui.dirty = true }
+/// Is this agent under its limit?
+pub fn App.room(mut a: App, who: u64) -> bool needs { World } {
+    if who == INTERN { return true }
+    if a.uses[who].at == 0 || ms() - a.uses[who].at > (if a.fast() { 45000 } else { 120000 }) { a.usage(who) }
+    let .Some(w) = fullest(a.uses[who].w) else { return true }
+    if w.percent < a.cfg.night.limit { return true }
+    let until = if w.reset > ms() { w.reset + 60000 } else { ms() + 1800000 }
+    a.bench[who] = Bench { why: "${round(w.percent)}% used, resting", until }
+    a.say(who, "at ${round(w.percent)}% of the limit, stepping back", HUB)
+    false
+}
+fn App.codex_model(mut a: App) -> str needs { World } {
+    if a.cfg.agents.codex.model != "auto" { return a.cfg.agents.codex.model.clone() }
+    if !a.env.fake.is_empty() { return "pretend" }
+    if !a.models_known { a.usage(CODEX) }
+    if a.models.is_empty() { "" } else { a.models[0].clone() }
+}
+
+// ── asking someone ──
+pub struct Ask { title: str, body: str, schema: str, look: bool = false, big: bool = false }
+
+fn App.launch(mut a: App, who: u64, job: Job) -> Run needs { World } fails { Trouble } {
+    a.id += 1
+    let port: u64 = 0
+    if who == INTERN && a.cfg.agents.opencode.model.is_empty() && !a.key.is_empty() && a.env.fake.is_empty() {
+        if !a.gate.open() { fail Trouble { why: "can't open a local port" } }
+        port = a.gate.port
+    }
+    Run.start(a.env, a.cfg, who, job, port, a.gate.pass, a.id)?
+}
+fn App.rules(a: App) -> str needs { World } { let t = read(join(a.root, "PROMPT.md")); clip(if t.trim().is_empty() { RULES.clone() } else { t }, 4000) }
+
+/// Marks an agent as out for a while. True when it's that kind of failure.
+fn App.sit(mut a: App, who: u64, r: Answer) -> bool needs { World } {
+    match r.fault {
+        .Limit => {
+            if a.bench[who].why.is_empty() {
+                a.hits += 1
+                let reset = if fullest(a.uses[who].w) is .Some(w) { w.reset } else { 0 }
+                let wait = if who == INTERN { std.num.min(600000, 15000 << std.num.min(5, a.hits)) } else { 1800000 }
+                a.bench[who] = Bench { why: "at its limit", until: if a.env.fake == "chaos" { ms() + 500 } else if who != INTERN && reset > ms() { reset } else { ms() + wait } }
+                a.say(who, "at the limit for now", HUB)
+            }
+            true
+        }
+        .Auth | .Missing => {
+            if a.bench[who].why.is_empty() { a.bench[who] = Bench { why: if r.fault == .Auth { "not signed in" } else { "not installed" }, until: if a.env.fake == "chaos" { ms() + 500 } else { 0 } }; a.say(who, "${a.bench[who].why}: ${r.error}", HUB) }
+            true
+        }
+        _ => false
+    }
+}
+/// A model the plan doesn't have: drop it and try the next one.
+fn App.wrong_model(mut a: App, who: u64, r: Answer) -> bool {
+    let t = std.text.ascii_lower_str(r.error)
+    if who != CODEX || a.models.len() < 2 || !t.contains("model") || !has_any(t, ["not supported", "not available", "not found", "not exist", "access"]) { return false }
+    let _ = try a.models.remove(0)
+    true
+}
+
+/// Asks the first one in `chain` who's free, and the next when he fails. .None when nobody managed.
+pub fn App.ask(mut a: App, given: Vec<u64>, q: Ask) -> Option<(u64, std.json.Value)> needs { World } fails { Halt } {
+    let chain = given.clone()
+    if chain.len() > 1 && !q.title.starts_with("the 10x") && chain[0] < 2 && chain[1] < 2 { // whoever has a lot more work left goes first when the other is nearly out
+        if a.uuc.left[chain[0]] is .Some(x) { if a.uuc.left[chain[1]] is .Some(y) { if x.left is .Some(l) { if y.left is .Some(r) { if l < r * 0.1 { let t = chain[0]; chain[0] = chain[1]; chain[1] = t } } } } }
+    }
+    let tries: [u64; 3] = [0, 0, 0]
+    let waits: u64 = 0
+    while true {
+        check(a)?
+        let who: Option<u64> = .None
+        for w in chain { if tries[w] < 3 && a.usable(w) { if a.room(w) { who = .Some(w); break } } }
+        check(a)?
+        let .Some(w) = who else {
+            for x in chain { if tries[x] >= 3 { return .None } }
+            let soon: u64 = 0
+            for x in chain { let u = a.bench[x].until; if !a.bench[x].why.is_empty() && u > 0 && (soon == 0 || u < soon) { soon = u } }
+            if soon > 0 && waits < 60 {
+                waits += 1
+                a.act[HUB] = "waiting for a free agent"
+                let now = ms()
+                a.nap(std.num.clamp(if soon > now { soon - now } else { 0 }, if a.env.fake == "chaos" { 200 } else { 3000 }, 600000)) catch { Halt {} => { a.act[HUB] = ""; fail Halt {} } }
+                a.act[HUB] = ""
+                continue
+            }
+            a.s.mode = "paused"
+            a.s.note = a.no_agents()
+            let note = a.s.note.clone()
+            a.say(HUB, note)
+            a.ui.bell = true
+            fail Halt {}
+        }
+        a.out(w, q.title, .Job)
+        a.act[w] = line(q.title, 60)
+        let model = if w == CODEX { a.codex_model() } else if w == CLAUDE && q.big { a.cfg.planner.model.clone() } else { "" }
+        let effort = if w == CLAUDE && q.big { a.cfg.planner.effort.clone() } else { "" }
+        let prompt = "${a.rules()}\n---\n${a.memory()}\n---\n# ${q.title}\n\n${q.body}\n"
+        let r = a.once(w, Job { prompt, schema: q.schema.clone(), look: q.look, model, effort, dir: a.root.clone(), hive: a.dir.clone(), log: join(join(a.dir, "logs"), "jobs.log") }, q.look)
+        a.act[w] = ""
+        check(a)?
+        if r.ok { if r.data is .Some(d) { if w == INTERN { a.hits = 0 }; a.out(w, said(d), .End); return .Some((w, d.clone())) } }
+        a.out(w, r.error, .Bad)
+        if a.wrong_model(w, r) || a.sit(w, r) { continue }
+        tries[w] += 1
+        a.nap(if a.env.fake.is_empty() { 3000 } else { 10 })?
+    }
+    .None
+}
+fn said(d: std.json.Value) -> str {
+    let s = line(jstr(d, "summary"), 200)
+    if !s.is_empty() { return s }
+    let k = jlist(d, "issues").len()
+    if k > 0 { "$k problem${s_of(k)} found" } else { "done" }
+}
+/// Runs one agent to its end. Stops it when the job is stopped.
+fn App.once(mut a: App, who: u64, job: Job, look: bool) -> Answer needs { World } {
+    let run = a.launch(who, job) catch { Trouble { why } => return Answer { ok: false, fault: if why == "not found" { .Missing } else { .Crash }, error: why } }
+    let acts: Vec<str> = []
+    while !run.poll(mut acts) && !a.stop && !a.quit {
+        for t in acts { a.act[who] = t.clone(); a.out(who, t) }
+        acts.clear()
+        a.tick(30)
+    }
+    let r = run.finish(a.stop || a.quit, !a.env.fake.is_empty())
+    note(a.env, who, r.cost, 0, look)
+    a.uses[who].at = 0
+    r
+}
+
+/// HANDOFF.md: what every agent knows.
+pub fn App.memory(a: App) -> str needs { World } {
+    let n = a.n
+    let p: Vec<str> = ["# HANDOFF.md", "App: ${n.idea}"]
+    if !n.stack.is_empty() { p.push("Built with: ${n.stack}") }
+    if !n.folders.is_empty() { p.push("Folders:\n- ${std.text.join(n.folders, "\n- ")}") }
+    if !n.spec.is_empty() { p.push("## Design\n${n.spec}") }
+    if !n.facts.is_empty() { p.push("## Decisions\n- ${std.text.join(n.facts, "\n- ")}") }
+    if !n.done.is_empty() { let from = if n.done.len() > 20 { n.done.len() - 20 } else { 0 }; p.push("## Done\n- ${std.text.join(n.done.slice(from, n.done.len()), "\n- ")}") }
+    if !n.open.is_empty() {
+        let o: Vec<str> = []
+        for x in n.open { if o.len() < 12 { o.push("- ${x.file}: ${x.problem}") } }
+        p.push("## Open bugs\n${std.text.join(o, "\n")}")
+    }
+    if !n.check.is_empty() { p.push("Check command (must pass): ${n.check}") }
+    if !n.run.is_empty() { p.push("Start the app: ${n.run}") }
+    let b = a.uuc.brief(a.cfg, ms())
+    if !b.is_empty() { p.push(b) }
+    std.text.join(p, "\n\n")
+}
+pub fn App.handoff(mut a: App) needs { World } {
+    let _ = write(join(a.root, "HANDOFF.md"), "${a.memory()}\n\nStage: ${if a.n.stage == "end" { "finished" } else { a.n.stage.clone() }}\n")
+}
