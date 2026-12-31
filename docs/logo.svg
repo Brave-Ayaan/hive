@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 150" role="img" aria-label="hive">
+  <defs><path id="h" d="M0-26 22.5-13V13L0 26-22.5 13V-13Z"/></defs>
+  <g fill="none" stroke="#80808A" stroke-width="3" stroke-linejoin="round">
+    <use href="#h" x="77" y="33"/><use href="#h" x="127" y="33"/><use href="#h" x="52" y="75"/><use href="#h" x="152" y="75"/><use href="#h" x="77" y="117"/><use href="#h" x="127" y="117"/>
+  </g>
+  <use href="#h" x="102" y="75" fill="#DF8CA3"/>
+  <g fill="#DF8CA3">
+    <path d="M220 30h18v36h22V30h18v90h-18V82h-22v38h-18z"/><path d="M296 30h18v90h-18z"/><path d="M328 30h19l17 62 17-62h19l-26 90h-20z"/><path d="M414 30h56v16h-38v20h32v16h-32v22h38v16h-56z"/>
+  </g>
+</svg>

@@ -1,0 +1,6 @@
+.hive/
+node_modules/
+*.key
+.env*
+*.log
+*.zip

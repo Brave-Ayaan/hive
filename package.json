@@ -1,0 +1,35 @@
+{
+  "name": "hive-agents",
+  "version": "3.0.0",
+  "description": "All your coding agents in one window. Claude Code and Codex design and review, a free model writes the code, from one careful agent to a swarm of 24.",
+  "type": "module",
+  "bin": {
+    "hive": "hive.mjs"
+  },
+  "files": [
+    "hive.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.mjs test/window.test.mjs && node hive.mjs selftest",
+    "chaos": "node test/chaos.mjs 10"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "opencode",
+    "ai-agents",
+    "terminal",
+    "tui",
+    "orchestrator"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Brave-Ayaan/hive.git"
+  }
+}
