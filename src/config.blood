@@ -1,7 +1,7 @@
 /// Settings (~/.config/hive/config.json) and the fixed facts about the agents.
 namespace hive
 
-pub const VERSION: str = "4.1.0"
+pub const VERSION: str = "5.0.0"
 pub const CLAUDE: u64 = 0
 pub const CODEX: u64 = 1
 pub const INTERN: u64 = 2
@@ -19,6 +19,8 @@ pub struct Agent {
     mode: str = ""
     /// where the program is, when it isn't on PATH
     path: str = ""
+    /// OpenCode: the second intern's model. "auto" is a free one OpenCode brings along, "off" is none
+    second: str = "auto"
 }
 @derive(std.Json)
 pub struct Agents {
@@ -46,6 +48,10 @@ pub struct Cfg {
     mode: str = "night"
     /// low, medium, high, ultra or max (Ctrl+S)
     speed: str = "low"
+    /// as many helpers as your usage has room for (/dynamic)
+    dynamic: bool = false
+    /// jobs run in the real programs' windows when they can
+    windows: bool = true
     /// quick at low speed: show the design and wait for Enter
     approve: bool = true
     timeoutMin: f64 = 30.0
@@ -69,11 +75,13 @@ pub struct Env {
     fake_file: str
     nim: str
     vars: Vec<str>
+    /// an API key was set that would have been used instead of your plan
+    had_key: bool = false
 }
 
 pub fn is_win() -> bool { std.os.target() is .Windows }
 
-pub fn Env.read() -> Env needs { std.sys.Env } {
+pub fn Env.read() -> Env needs { std.sys.Env, std.sys.Fs } {
     let var = std.sys.Env.var("HOME") ?? ""
     let home = if is_win() || var.is_empty() { std.sys.Env.var("USERPROFILE") ?? var } else { var }
     let conf = std.sys.Env.var("HIVE_HOME") ?? ""
@@ -82,6 +90,14 @@ pub fn Env.read() -> Env needs { std.sys.Env } {
         let k = std.text.ascii_upper_str(kv.0)
         if k.is_empty() || k.starts_with("CLAUDE_CODE") || k == "CLAUDECODE" || k == "NVIDIA_API_KEY" || k.starts_with("=") { continue }
         vars.push("${kv.0}=${kv.1}")
+    }
+    // signed in with a plan: that's what hive uses, not a key that happens to be around
+    let plan = jsub(parse_json(read(join(home, ".claude.json"))) ?? std.json.Value.Null, "oauthAccount").is_object() && (std.sys.Env.var("HIVE_USE_API_KEY") ?? "").is_empty()
+    let key = false
+    if plan {
+        let keep: Vec<str> = []
+        for v in vars { let u = std.text.ascii_upper_str(v[0..(v.find("=") ?? v.len())].clone()); if u == "ANTHROPIC_API_KEY" || u == "ANTHROPIC_AUTH_TOKEN" { key = true } else { keep.push(v.clone()) } }
+        vars = keep
     }
     let tmp = if is_win() { std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? home } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
     Env {
@@ -94,6 +110,7 @@ pub fn Env.read() -> Env needs { std.sys.Env } {
         nim: std.sys.Env.var("HIVE_NVIDIA_URL") ?? "https://integrate.api.nvidia.com/v1"
         vars
         home
+        had_key: key
     }
 }
 

@@ -143,11 +143,24 @@ pub fn has_any(s: str, words: [str]) -> bool {
 pub fn says_limit(m: str) -> bool {
     let t = std.text.ascii_lower_str(m)
     if has_any(t, ["quota", "too many requests", "out of credits", "out of usage", "limit reached", "limit exceeded", "hit your", "insufficient credit", "insufficient balance", "insufficient_quota"]) { return true }
-    if t.contains("429") { return true }
+    if has_number(t, "429") { return true }
     t.contains("limit") && has_any(t, ["usage", "session", "weekly", "hourly", "rate", "spend"])
 }
+/// The number on its own, not as digits inside a longer one: Windows' crash codes are long numbers.
+fn has_number(t: str, n: str) -> bool {
+    let w = ""
+    for c in "$t ".chars() { let x = std.text.from_scalar(c); if c >= 48 && c <= 57 || c >= 97 && c <= 122 || c == 45 || c == 95 { w.push(x) } else { if w == n { return true }; w = "" } }
+    false
+}
+/// Whole phrases only: "login" alone is also the name of a page in half of all apps.
 pub fn says_auth(m: str) -> bool {
-    has_any(std.text.ascii_lower_str(m), ["not logged in", "login", "log in", "unauthorized", "unauthorised", "401", "authenticat", "api key", "credentials"])
+    let t = std.text.ascii_lower_str(m)
+    has_any(t, ["not logged in", "not signed in", "please log in", "please login", "please sign in", "log in again", "login required", "run /login", "codex login", "auth login", "unauthorized", "unauthorised", "authentication_error", "authentication failed", "failed to authenticate", "invalid api key", "invalid x-api-key", "incorrect api key", "no api key", "missing api key", "api key not", "token has expired", "missing bearer"]) || has_number(t, "401")
+}
+test "knows a limit and a missing sign-in from other trouble" {
+    assert says_auth("API Error: 401 unauthorized") && says_auth("Not logged in · Please run /login") && says_auth("error (401)") && says_auth("Invalid API key")
+    assert !says_auth("ended with code -1073740117 and no answer: 0xc0000401a") && !says_auth("can't edit src/login.js") && !says_auth("ended with code 14012")
+    assert says_limit("API Error 429: slow down") && says_limit("You've hit your usage limit") && !says_limit("ended with code -1073741429 and no answer")
 }
 
 // ── JSON, read leniently: models get shapes wrong ──

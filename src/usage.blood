@@ -1,0 +1,198 @@
+/// How much of a limit is left. Claude Code can be asked in several ways, and which one works depends on its version and
+/// settings, so hive tries them one after the other and remembers the one that did:
+///   1. ask the program itself   2. `claude -p /usage`   3. open it in a hidden window, type /usage and read the screen
+///   4. what Claude Code noted down the last time   5. ask you
+namespace hive
+
+pub const WAYS: [str; 5] = ["asking Claude Code", "claude -p /usage", "reading its /usage screen", "what Claude Code last saved", "what you typed"]
+
+fn number_before(l: str, mark: str) -> Option<f64> {
+    let i = l.find(mark) ?? l.len()
+    if i == l.len() { return .None }
+    let b = std.bytes.of_str(l)
+    let k = i
+    while k > 0 && (b[k - 1] >= 48 && b[k - 1] <= 57 || b[k - 1] == 46) { k -= 1 }
+    if k == i { return .None }
+    let n: Option<f64> = try std.num.parse_f64(l[k..i])
+    n
+}
+/// The percentages in what /usage prints, on one line each or spread out as on its screen.
+pub fn usage_text(t: str) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let mins: u64 = 0
+    for raw in t.lines() {
+        let l = std.text.ascii_lower_str(raw)
+        if l.contains("current session") || l.contains("5-hour") || l.contains("5h limit") { mins = 300 }
+        else if l.contains("current week") || l.contains("weekly limit") { mins = if l.contains("only") || l.contains("(") && !l.contains("all models") { 0 } else { 10080 } }
+        else if l.contains("extra usage") || l.contains("usage credits") { mins = 0 }
+        if mins == 0 { continue }
+        let p: Option<f64> = if number_before(l, "% used") is .Some(x) { .Some(x) } else if number_before(l, "% left") is .Some(x) { .Some(100.0 - x) } else { .None }
+        if p is .Some(x) { if x >= 0.0 && x <= 100.0 { out.push(Window { percent: x, reset: 0, mins }); mins = 0 } }
+    }
+    out
+}
+fn limits_in(lim: std.json.Value) -> Vec<Window> {
+    let out: Vec<Window> = []
+    for k in ["five_hour", "seven_day"] {
+        let w = jsub(lim, k)
+        if w.get_view("utilization").is_none() || jsub(w, "utilization").is_null() { continue }
+        let p = if jnum(w, "utilization_precise") > 0.0 { jnum(w, "utilization_precise") } else { jnum(w, "utilization") }
+        let r = when(w, "resets_at")
+        out.push(Window { percent: p, reset: r, mins: if k == "five_hour" { 300 } else { 10080 } })
+    }
+    out
+}
+/// Claude Code keeps its last answer in ~/.claude.json. hive takes only that from it. A window that has started over since counts as empty.
+fn saved_usage(e: Env, old: u64) -> Vec<Window> needs { std.sys.Fs, std.sys.Clock } {
+    let c = jsub(parse_json(read(join(e.home, ".claude.json"))) ?? std.json.Value.Null, "cachedUsageUtilization")
+    let t = jnum(c, "fetchedAtMs").to_u64()
+    if t == 0 || ms() > t + old { return [] }
+    let w = limits_in(jsub(c, "utilization"))
+    for i in 0..w.len() { if w[i].reset > 0 && w[i].reset < ms() { w[i].percent = 0.0; w[i].reset = 0 } }
+    w
+}
+fn App.claude_way(mut a: App, way: u64, p: Prog) -> Vec<Window> needs { World } {
+    match way {
+        0 => {
+            let (args, say) = usage_ask(CLAUDE)
+            for l in a.short(p, args, say, 40000, true).out.lines() { if usage_in(CLAUDE, l) is .Some(w) { return w.clone() } }
+            []
+        }
+        1 => usage_text(clean(a.short(p, ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-chrome"], "", 40000, true).out))
+        2 => a.usage_screen(p)
+        3 => saved_usage(a.env, 18000000)
+        _ => if a.told_at > 0 && ms() < a.told_at + 7200000 { a.told.clone() } else { [] }
+    }
+}
+/// The hidden window: only in a folder you've already said you trust, because hive doesn't answer that question for you.
+fn App.usage_screen(mut a: App, p: Prog) -> Vec<Window> needs { World } {
+    if a.screen_at > 0 && ms() < a.screen_at + 600000 { return [] }
+    a.screen_at = ms()
+    let dir = ""
+    let all = jsub(parse_json(read(join(a.env.home, ".claude.json"))) ?? std.json.Value.Null, "projects")
+    if !a.root.is_empty() && trusted(a.env, a.root) { dir = a.root.clone() }
+    for k in keys_of(all) { if dir.is_empty() && jbool(jsub(all, k), "hasTrustDialogAccepted") && exists(k) { dir = k.clone() } }
+    if dir.is_empty() { return [] }
+    a.term_open(SLOTS, p, ["--strict-mcp-config", "--no-chrome"], dir, [], "usage") catch { Trouble { .. } => return [] }
+    let out: Vec<Window> = []
+    let start = ms()
+    let step: u64 = 0
+    let t = start
+    while ms() < start + 45000 && !a.stop && !a.quit {
+        a.tick(20)
+        let .Some(i) = a.term(SLOTS) else { break }
+        if a.terms[i].over { break }
+        let now = ms()
+        let s = std.text.ascii_lower_str(a.screen(SLOTS))
+        if s.contains("trust this folder") || s.contains("do you trust") || s.contains("log in") || s.contains("login method") { break }
+        if step == 0 && now > start + 2500 && now > a.terms[i].seen + 1200 && !s.is_empty() { let _ = try a.terms[i].pty.write_all(std.bytes.of_str("/usage")); step = 1; t = now }
+        else if step == 1 && now > t + 1000 { let _ = try a.terms[i].pty.write_all([13]); step = 2; t = now }
+        else if step == 2 && now > t + 700 { let w = usage_text(a.screen(SLOTS)); if !w.is_empty() && now > a.terms[i].seen + 700 || now > t + 20000 { out = w; break } }
+    }
+    a.term_close(SLOTS)
+    out
+}
+fn App.claude_usage(mut a: App) needs { World } {
+    let .Some(p) = program(a.env, a.cfg, CLAUDE) else { return }
+    let quick = saved_usage(a.env, 240000)
+    let order: Vec<u64> = [a.way]
+    for w in 0..5u64 { if w != a.way { order.push(w) } }
+    for w in order {
+        if a.stop || a.quit { return }
+        let r = a.claude_way(w, p)
+        if r.is_empty() && !quick.is_empty() { a.uses[CLAUDE].w = quick; a.uses[CLAUDE].known = true; a.how = 3; a.count(); return } // another window asked a moment ago
+        if r.is_empty() { continue }
+        a.uses[CLAUDE].w = r
+        a.uses[CLAUDE].known = true
+        a.how = w
+        if w < 3 { a.way = w }
+        a.asked = false
+        a.count()
+        return
+    }
+    a.uses[CLAUDE].w = []
+    a.uses[CLAUDE].known = false
+    a.uses[CLAUDE].at = ms() + 480000 // nothing works: not again for ten minutes
+    a.count()
+    if !a.asked {
+        a.asked = true
+        a.ui.bell = true
+        a.ui.info = ["hive can't read how much of Claude is left. Type /usage in Claude's window (alt+2) and tell hive the two \"used\" numbers: /usage claude 40 62"]
+        a.say(HUB, "Claude's usage can't be read. Tell hive: /usage claude 40 62")
+    }
+}
+/// "/usage claude 40 62": used in this session, and this week.
+pub fn App.tell_usage(mut a: App, who: u64, n: Vec<f64>) needs { World } {
+    let w: Vec<Window> = [Window { percent: std.num.clamp(n[0], 0.0, 100.0), reset: 0, mins: 300 }]
+    if n.len() > 1 { w.push(Window { percent: std.num.clamp(n[1], 0.0, 100.0), reset: 0, mins: 10080 }) }
+    if who == CLAUDE { a.told = w.clone(); a.told_at = ms(); a.how = 4 }
+    a.uses[who].w = w
+    a.uses[who].known = true
+    a.uses[who].at = ms() + 1200000
+    a.count()
+}
+/// `hive usage`: every way, one by one, and what it said. To find out why one doesn't work.
+pub fn App.usage_report(mut a: App, mut out: Vec<str>) needs { World } {
+    if a.env.had_key { out.push("An ANTHROPIC_API_KEY is set on this PC. Claude Code would use that instead of your plan; hive leaves it out.") }
+    let .Some(p) = program(a.env, a.cfg, CLAUDE) else { out.push("Claude Code isn't installed."); return }
+    out.push("Claude Code  ${line(a.short(p, ["--version"], "", 20000).out, 60)}  ${p.file}")
+    for w in 0..4u64 {
+        let r = a.claude_way(w, p)
+        let t: Vec<str> = []
+        for x in r { t.push("${round(x.percent)}% of the ${if x.mins == 300 { "5 hours" } else { "week" }} used") }
+        out.push("${if r.is_empty() { "✗" } else { "✓" }} ${fill(WAYS[w], 30)}${if t.is_empty() { if w == 2 { "nothing (it only looks in a folder you've told Claude Code you trust)" } else { "nothing" } } else { std.text.join(t, ", ") }}")
+    }
+}
+
+// ── dynamic mode ──
+/// How much may still be used before hive steps back, in %, and the minutes until the short window starts over.
+fn App.spare(a: App, who: u64) -> (f64, u64) needs { World } {
+    let best: f64 = 100.0
+    let mins: u64 = 9999
+    if a.uses[who].w.is_empty() { return (25.0, mins) } // unknown: be modest
+    for w in a.uses[who].w {
+        best = std.num.min(best, a.cfg.night.limit - w.percent)
+        if w.mins <= 300 && w.reset > ms() { mins = (w.reset - ms()) / 60000 }
+    }
+    (std.num.max(best, 0.0), mins)
+}
+/// Plenty left: many helpers. Running low: fewer. What's left just before the window starts over would be lost, so use it.
+pub fn helpers(spare: f64, mins: u64) -> u64 {
+    let n: u64 = if spare >= 60.0 { 6 } else if spare >= 40.0 { 4 } else if spare >= 20.0 { 2 } else if spare > 0.0 { 1 } else { 0 }
+    if mins <= 75 && spare >= 15.0 { std.num.min(n * 2, 8) } else { n }
+}
+pub fn App.flexible(a: App) -> Level needs { World } {
+    let (cs, cm) = a.spare(CLAUDE)
+    let (xs, xm) = a.spare(CODEX)
+    let c = helpers(cs, cm)
+    let x = (helpers(xs, xm) + 1) / 2
+    let l = level(if c >= 4 { 3 } else { 2 })
+    l.crew = [c, x, if a.second.is_empty() || a.key.is_empty() { 3 } else { 5 }]
+    l.eyes = std.num.clamp(c + x, 2, 6)
+    l
+}
+/// Says it when the crew grows or shrinks. Nobody is cut off: who's writing finishes his piece first, there's just no next one.
+pub fn App.watch_crew(mut a: App) needs { World } {
+    if !a.cfg.dynamic { return }
+    let c = a.lv().crew
+    for w in [CLAUDE, CODEX] {
+        let old = a.crew_was[w]
+        if c[w] == old || !a.usable(w) || a.uses[w].at == 0 { continue }
+        a.crew_was[w] = c[w]
+        let left = if fullest(a.uses[w].w) is .Some(f) { "${round(100.0 - f.percent)}% left" } else { "usage unknown" }
+        a.say(HUB, if old == 9 { "dynamic: $left, so ${c[w]} ${label(w)} helper${s_of(c[w])}" } else if c[w] < old { "dynamic: ${label(w)} has $left. From $old helpers to ${c[w]}, once they finish what they're writing" } else { "dynamic: ${label(w)} has $left. From $old helper${s_of(old)} to ${c[w]}" })
+    }
+}
+
+test "reads /usage as text and as a screen" {
+    let a = usage_text("You are currently using your subscription\n\nCurrent session: 37% used · resets Jan 1, 5:47am (UTC)\nCurrent week (all models): 62% used · resets Jan 4\nCurrent week (Opus only): 90% used")
+    assert a.len() == 2 && a[0].percent == 37.0 && a[0].mins == 300 && a[1].percent == 62.0 && a[1].mins == 10080
+    let b = usage_text(" Current session\n ████▌        9% used\n Resets 5:47am\n\n Current week (all models)\n ███  41.5% used\n\n Current week (Sonnet only)\n  99% used")
+    assert b.len() == 2 && b[0].percent == 9.0 && b[1].percent == 41.5
+    assert usage_text("5h limit: [███] 80% left (resets 04:12)\nWeekly limit: [██] 30% left")[1].percent == 70.0
+    assert usage_text("Estimated cost: 0.00\nUsage: 0 input, 0 output").is_empty()
+}
+test "helpers follow what's left" {
+    assert helpers(90.0, 200) == 6 && helpers(30.0, 200) == 2 && helpers(5.0, 200) == 1 && helpers(0.0, 10) == 0
+    assert helpers(30.0, 40) == 4 && helpers(10.0, 40) == 1
+}

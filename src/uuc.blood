@@ -256,14 +256,7 @@ pub fn usage_in(who: u64, l: str) -> Option<Vec<Window>> {
     if who == CLAUDE {
         let r = jsub(v, "response")
         if jstr(r, "request_id") != "u" { return .None }
-        let lim = jsub(jsub(r, "response"), "rate_limits")
-        for k in ["five_hour", "seven_day"] {
-            let w = jsub(lim, k)
-            if w.get_view("utilization").is_none() || jsub(w, "utilization").is_null() { continue }
-            let p = if jnum(w, "utilization_precise") > 0.0 { jnum(w, "utilization_precise") } else { jnum(w, "utilization") }
-            out.push(Window { percent: p, reset: when(w, "resets_at"), mins: if k == "five_hour" { 300 } else { 10080 } })
-        }
-        return .Some(out)
+        return .Some(limits_in(jsub(jsub(r, "response"), "rate_limits")))
     }
     if jnum(v, "id") != 2.0 { return .None }
     let lim = jsub(jsub(v, "result"), "rateLimits")

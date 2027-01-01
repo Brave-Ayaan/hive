@@ -37,6 +37,21 @@ pub linear struct App {
     models: Vec<str>
     models_known: bool = false
     gate: Gate
+    /// the programs in their windows
+    terms: Vec<Term>
+    /// the second intern's free model, and until when it's out
+    second: str = ""
+    second_known: bool = false
+    second_out: u64 = 0
+    /// Claude's usage: the way that worked, the one behind the number now, and what you told hive
+    way: u64 = 0
+    how: u64 = 0
+    asked: bool = false
+    told: Vec<Window>
+    told_at: u64 = 0
+    screen_at: u64 = 0
+    /// how many of each dynamic mode last had
+    crew_was: [u64; 3] = [9, 9, 9]
     key: str = ""
     queue: Vec<str>
     sw: Swarm
@@ -64,8 +79,8 @@ pub fn fullest(w: Vec<Window>) -> Option<Window> {
 
 pub fn needs_wait(s: State) -> bool { s.mode == "running" }
 fn check(a: App) fails { Halt } { if a.stop || a.quit { fail Halt {} } }
-pub fn App.fast(a: App) -> bool { a.cfg.speed != "low" }
-pub fn App.lv(a: App) -> Level { level(level_index(a.cfg.speed) ?? 0) }
+pub fn App.fast(a: App) -> bool { a.cfg.dynamic || a.cfg.speed != "low" }
+pub fn App.lv(a: App) -> Level needs { World } { if a.cfg.dynamic { a.flexible() } else { level(level_index(a.cfg.speed) ?? 0) } }
 pub fn App.busy(a: App) -> bool { a.n.stage != "" && a.n.stage != "end" }
 
 // ── the project ──
@@ -165,7 +180,9 @@ pub fn App.tick(mut a: App, wait: u64) needs { World } {
         }
         if a.s.mode == "running" { keep_awake(true) }
     }
-    if a.ui.on() { a.window(wait) } else { std.time.sleep(std.time.millis(wait.to_i64())) }
+    if a.ui.opening { a.ui.opening = false; a.terms_open() }
+    if a.terms.len_linear() > 0 { a.pump() }
+    if a.ui.on() { a.window(if a.ui.page == 1 && wait > 15 { 15 } else { wait }) } else { std.time.sleep(std.time.millis(wait.to_i64())) }
 }
 fn App.nap(mut a: App, t: u64) needs { World } fails { Halt } {
     let end = ms() + t
@@ -221,6 +238,7 @@ pub fn App.usage(mut a: App, who: u64) needs { World } {
         a.count()
         return
     }
+    if who == CLAUDE { a.claude_usage(); return }
     let .Some(p) = program(a.env, a.cfg, who) else { return }
     let (args, say) = usage_ask(who)
     let k = Kid.start(command(a.env, p, args, a.env.tmp), say, 30000, true) catch { std.sys.IoError { .. } => return }
@@ -243,7 +261,7 @@ pub fn App.count(mut a: App) needs { World } { a.uuc.refresh(a.env, a.cfg, [a.us
 /// Is this agent under its limit?
 pub fn App.room(mut a: App, who: u64) -> bool needs { World } {
     if who == INTERN { return true }
-    if a.uses[who].at == 0 || ms() - a.uses[who].at > (if a.fast() { 45000 } else { 120000 }) { a.usage(who) }
+    if a.uses[who].at == 0 || ms() > a.uses[who].at && ms() - a.uses[who].at > (if a.fast() { 45000 } else { 120000 }) { a.usage(who) }
     let .Some(w) = fullest(a.uses[who].w) else { return true }
     if w.percent < a.cfg.night.limit { return true }
     let until = if w.reset > ms() { w.reset + 60000 } else { ms() + 1800000 }
@@ -263,12 +281,24 @@ pub struct Ask { title: str, body: str, schema: str, look: bool = false, big: bo
 
 fn App.launch(mut a: App, who: u64, job: Job) -> Run needs { World } fails { Trouble } {
     a.id += 1
+    if a.stage_for(who, job) is .Some(s) {
+        let limit = (a.cfg.timeoutMin * 60000.0).to_u64()
+        if a.launch_live(s, who, job, limit) {
+            let i = a.term(s) ?? 0
+            return Run { kid: Vec.new_linear<Kid>(), slot: .Some(s), id: a.id, title: a.terms[i].title.clone(), answer: join(join(join(job.dir, ".hive"), "answers"), "${a.id}.json"), due: ms() + limit, who, model: job.model.clone(), last: "", schema_file: "", log: job.log.clone(), lines: [] }
+        }
+    }
     let port: u64 = 0
-    if who == INTERN && a.cfg.agents.opencode.model.is_empty() && !a.key.is_empty() && a.env.fake.is_empty() {
+    let second = ""
+    if who == INTERN && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() {
+        let free = a.free_second()
+        if !free.is_empty() && (a.key.is_empty() || a.id % 2 == 0 && ms() > a.second_out) { second = free }
+    }
+    if who == INTERN && second.is_empty() && a.cfg.agents.opencode.model.is_empty() && !a.key.is_empty() && a.env.fake.is_empty() {
         if !a.gate.open() { fail Trouble { why: "can't open a local port" } }
         port = a.gate.port
     }
-    Run.start(a.env, a.cfg, who, job, port, a.gate.pass, a.id)?
+    Run.start(a.env, a.cfg, who, job, port, a.gate.pass, a.id, second)?
 }
 fn App.rules(a: App) -> str needs { World } { let t = read(join(a.root, "PROMPT.md")); "${clip(if t.trim().is_empty() { RULES.clone() } else { t }, 4000)}${if a.auto_on() { "\n$DECIDE" } else { "" }}" }
 
@@ -357,21 +387,22 @@ fn said(d: std.json.Value) -> str {
 fn App.once(mut a: App, who: u64, job: Job, look: bool) -> Answer needs { World } {
     let run = a.launch(who, job) catch { Trouble { why } => return Answer { ok: false, fault: if why == "not found" { .Missing } else { .Crash }, error: why } }
     let acts: Vec<str> = []
-    while !run.poll(mut acts) && !a.stop && !a.quit {
+    while !a.poll_run(mut run, mut acts) && !a.stop && !a.quit {
         for t in acts { a.act[who] = t.clone(); a.out(who, t) }
         acts.clear()
         a.tick(30)
     }
-    let r = run.finish(a.stop || a.quit, !a.env.fake.is_empty())
+    let halt_ = a.stop || a.quit
+    let r = a.finish_run(move run, halt_)
     note(a.env, who, r.cost, 0, look)
-    a.uses[who].at = 0
+    if a.uses[who].at < ms() { a.uses[who].at = 0 }
     r
 }
 
 /// HANDOFF.md: what every agent knows.
 pub fn App.memory(a: App) -> str needs { World } {
     let n = a.n
-    let p: Vec<str> = ["# HANDOFF.md", "App: ${n.idea}"]
+    let p: Vec<str> = ["# HANDOFF.md", "App: ${if n.brief.is_empty() { n.idea.clone() } else { n.brief.clone() }}"]
     if !n.stack.is_empty() { p.push("Built with: ${n.stack}") }
     if !n.folders.is_empty() { p.push("Folders:\n- ${std.text.join(n.folders, "\n- ")}") }
     if !n.spec.is_empty() { p.push("## Design\n${n.spec}") }

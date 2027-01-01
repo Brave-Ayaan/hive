@@ -44,7 +44,7 @@ pub fn new_project(c: Cfg, name: str) -> str needs { std.sys.Fs } fails { Troubl
 pub fn App.new(move e: Env, move c: Cfg, move ui: Ui) -> App needs { World } {
     let a = App {
         ui, snaps: [], panes: [[], [], []], feed: [], bench: [Bench {}, Bench {}, Bench {}], uses: [Use {}, Use {}, Use {}]
-        uuc: Uuc {}, models: [], gate: Gate.closed(), key: "", queue: [], sw: Swarm {}, env: e, cfg: c
+        uuc: Uuc {}, models: [], gate: Gate.closed(), terms: Vec.new_linear<Term>(), told: [], key: "", queue: [], sw: Swarm {}, env: e, cfg: c
     }
     for w in 0..3u64 { a.has[w] = program(a.env, a.cfg, w).is_some() }
     a.key = load_key(a.env)
@@ -89,6 +89,7 @@ pub fn App.open(mut a: App, root: str) needs { World } fails { Trouble } {
     a.s = std.json.decode<State>(read(join(a.dir, "state.json"))) catch { std.json.Bad { .. } => State {} }
     a.n = std.json.decode<Night>(read(join(a.dir, "job.json"))) catch { std.json.Bad { .. } => Night {} }
     a.orphans()
+    clear_work(a.env, a.near())
     a.feed = []
     let bus = read(join(a.dir, "bus.jsonl")).lines()
     for i in (if bus.len() > 60 { bus.len() - 60 } else { 0 })..bus.len() { if parse_json(bus[i]) is .Some(v) { if !jstr(v, "from").is_empty() { continue }; a.feed.push(Msg { from: jnum(v, "from").to_u64(), to: jnum(v, "to").to_u64(), text: line(jstr(v, "text"), 400) }) } }
@@ -114,7 +115,9 @@ pub fn App.leave(mut a: App) needs { World } {
     a.save()
     remove(join(a.dir, "hub.lock"))
     remove(join(a.dir, "agents.txt")) // everybody has stopped
+    for s in 0..SLOTS { a.term_close(s) }
     let _ = try std.sys.Fs.remove_tree(a.copies())
+    clear_work(a.env, a.near())
     a.root = ""
     a.dir = ""
     a.s = State {}
@@ -125,7 +128,9 @@ pub fn App.leave(mut a: App) needs { World } {
 }
 pub fn App.end(move a: App) needs { World } {
     a.leave()
-    let App { gate, ui, .. } = move a
+    for s in 0..SLOTS { a.term_close(s) }
+    let App { gate, ui, terms, .. } = move a
+    std.Vec.drain_with(move terms) { move t => { t.end() } }
     gate.end()
     ui.close()
 }

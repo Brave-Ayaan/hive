@@ -56,7 +56,7 @@ pub fn program(e: Env, c: Cfg, n: u64) -> Option<Prog> needs { std.sys.Fs, std.s
     which(e, name_of(n), c.agent(n).path)
 }
 
-fn env_with(e: Env, extra: Vec<str>) -> Vec<str> {
+pub fn env_with(e: Env, extra: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for v in e.vars {
         let key = v[0..(v.find("=") ?? v.len())].clone()
@@ -68,6 +68,13 @@ fn env_with(e: Env, extra: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Claude Code uses an API key from the environment before your plan, without saying so. That bills the key, and there's
+/// no usage to see.
+pub fn without_keys(e: Env) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in e.vars { let u = std.text.ascii_upper_str(v[0..(v.find("=") ?? v.len())].clone()); if u != "ANTHROPIC_API_KEY" && u != "ANTHROPIC_AUTH_TOKEN" { out.push(v.clone()) } }
+    out
+}
 pub fn command(e: Env, p: Prog, args: Vec<str>, cwd: str, extra: Vec<str> = Vec.new<str>()) -> std.sys.Command {
     let c = std.sys.command(p.file)
     for a in p.pre { c.args.push(a.clone()) }

@@ -25,7 +25,21 @@ pub struct Answer {
 }
 
 pub linear struct Run {
-    kid: Kid
+    /// none when the job runs in a window
+    kid: Vec<Kid>
+    slot: Option<u64> = .None
+    id: u64 = 0
+    title: str = ""
+    answer: str = ""
+    looked: u64 = 0
+    peeked: u64 = 0
+    stuck: u64 = 0
+    got: u64 = 0
+    due: u64 = 0
+    told: bool = false
+    late: bool = false
+    /// the second intern
+    second: bool = false
     who: u64
     model: str
     data: Option<std.json.Value> = .None
@@ -49,11 +63,11 @@ pub fn units(fresh: f64, written: f64, cached: f64, out: f64, model: str) -> f64
 const FREE_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
 /// What the intern may never do while nobody is watching. A list of rules, not a wall.
 const DENIED: [str; 17] = ["git push*", "git reset --hard*", "*npm publish*", "*cargo publish*", "*install -g*", "*i -g *", "winget *", "scoop *", "choco *", "shutdown*", "format *", "diskpart*", "reg *", "setx *", "schtasks*", "sc *", "net user*"]
-pub fn intern_config(look: bool, port: u64, pass: str, model: str) -> str {
+pub fn intern_config(look: bool, port: u64, pass: str, model: str, live: bool = false) -> str {
     let bash = "\"*\":\"allow\""
     for p in DENIED { bash.push(",${std.json.encode(p)}:\"deny\"") }
-    let edit = if look { "deny" } else { "allow" }
-    let c = "{\"autoupdate\":false,\"share\":\"disabled\",\"permission\":{\"edit\":\"$edit\",\"bash\":{$bash},\"webfetch\":\"allow\",\"external_directory\":\"deny\",\"doom_loop\":\"deny\",\"task\":\"deny\",\"question\":\"deny\"}"
+    let edit = if look && live { "{\"*\":\"deny\",\".hive/answers/*\":\"allow\"}" } else if look { "\"deny\"" } else { "\"allow\"" }
+    let c = "{\"autoupdate\":false,\"share\":\"disabled\",\"permission\":{\"edit\":$edit,\"bash\":{$bash},\"webfetch\":\"allow\",\"external_directory\":\"deny\",\"doom_loop\":\"deny\",\"task\":\"deny\",\"question\":\"deny\"}"
     if port > 0 {
         let m = std.json.encode(model)
         c.push(",\"provider\":{\"hivefree\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"NVIDIA\",\"options\":{\"baseURL\":\"http://127.0.0.1:$port/v1\",\"apiKey\":\"$pass\"},\"models\":{$m:{\"name\":$m,\"limit\":{\"context\":256000,\"output\":32000}}}}}")
@@ -64,7 +78,7 @@ pub fn intern_config(look: bool, port: u64, pass: str, model: str) -> str {
 pub fn free_model(c: Cfg) -> str { if c.nvidia.model == "auto" || c.nvidia.model.is_empty() { FREE_MODEL.clone() } else { c.nvidia.model.clone() } }
 
 /// `port` is the gate's, or 0 when the intern uses a model of his own.
-pub fn Run.start(e: Env, c: Cfg, who: u64, job: Job, port: u64, pass: str, id: u64) -> Run needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+pub fn Run.start(e: Env, c: Cfg, who: u64, job: Job, port: u64, pass: str, id: u64, second: str = "") -> Run needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let p = program(e, c, who) ?? fail Trouble { why: "not found" }
     let a = c.agent(who)
     let tmp = join(job.hive, "tmp")
@@ -96,14 +110,16 @@ pub fn Run.start(e: Env, c: Cfg, who: u64, job: Job, port: u64, pass: str, id: u
         args = ["run", "--format", "json", "--dir", "${job.dir}"]
         if job.look { args.push("--agent"); args.push("plan") }
         let free = free_model(c)
-        if port > 0 { args.push("-m"); args.push("hivefree/$free") } else if !a.model.is_empty() { args.push("-m"); args.push(a.model.clone()) }
+        if port > 0 { args.push("-m"); args.push("hivefree/$free") } else if !a.model.is_empty() { args.push("-m"); args.push(a.model.clone()) } else if !second.is_empty() { args.push("-m"); args.push(second.clone()) }
         args.push("Do the task below. Your final message must be only the JSON object it describes.")
         prompt.push("\n\nThe JSON must match this schema exactly:\n${job.schema}\n")
         extra.push("OPENCODE_CONFIG_CONTENT=${intern_config(job.look, port, pass, free)}")
     }
     let limit = (c.timeoutMin * 60000.0).to_u64()
     let kid = Kid.start(command(e, p, args, job.dir, extra), prompt, limit, false, join(job.hive, "agents.txt")) catch { std.sys.IoError { kind, path } => fail Trouble { why: "${line(path, 80)}: ${kind.message()}" } }
-    Run { kid: move kid, who, model, last, schema_file, log: job.log.clone(), lines: [] }
+    let all = Vec.new_linear<Kid>()
+    all.push_linear(move kid)
+    Run { kid: move all, second: !second.is_empty(), who, model, last, schema_file, log: job.log.clone(), lines: [] }
 }
 
 /// "editing app.js": what a tool call amounts to.
@@ -166,17 +182,17 @@ fn Run.hear(mut r: Run, l: str, mut acts: Vec<str>) {
 /// Takes what has arrived; `acts` gets a line for everything it did. True once it's over.
 pub fn Run.poll(mut r: Run, mut acts: Vec<str>) -> bool needs { std.sys.Clock } {
     let got: Vec<str> = []
-    let over = r.kid.poll(mut got)
+    let over = r.kid[0].poll(mut got)
     for l in got { if r.raw.len() < 200000 { r.raw.push(l); r.raw.push("\n") }; r.hear(l, mut acts) }
     over
 }
 /// Ends it (however far it got) and says how it went.
 pub fn Run.finish(move r: Run, stopped: bool, fake: bool) -> Answer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let code = r.kid.code()
-    let why = r.kid.why.clone()
-    let err = r.kid.errors()
+    let code = r.kid[0].code()
+    let why = r.kid[0].why.clone()
+    let err = r.kid[0].errors()
     let Run { kid, who, data, text, error, tokens, cost, last, schema_file, log, raw, .. } = move r
-    kid.end()
+    std.Vec.drain_with(move kid) { move k => { k.end() } }
     if who == CODEX { let t = read(last); if !t.is_empty() { text = t }; remove(last); remove(schema_file) }
     if !log.is_empty() { append(log, "\n── ${name_of(who)} exit $code $why\n${clean(raw)}\n${tail(err, 4000)}\n") }
     if data.is_none() { data = find_json(text) }

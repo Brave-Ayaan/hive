@@ -35,6 +35,8 @@ pub struct Night {
     /// a change that's only half done starts here
     half: str = ""
     looked: bool = false
+    /// what you said, tidied up by the free model. The designer also gets your own words
+    brief: str = ""
     /// full permission: extra rounds so far, and the tasks built in the ones before
     turn: u64 = 0, built: u64 = 0
 }

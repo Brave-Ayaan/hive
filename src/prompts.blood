@@ -76,7 +76,7 @@ ${clip(idea, 8000)}
 Files already there:
 $tree
 
-stack: language, framework and main libraries, chosen for a ${if win { "Windows" } else { "Linux or Mac" }} PC, simple and well known, following what the owner asked for. folders: the project's folders (3 to 8, relative paths) and what belongs in each.
+stack: language, framework and main libraries, chosen for a ${if win { "Windows" } else { "Linux or Mac" }} PC, simple and well known, following what the owner asked for. folders: the project's folders (3 to 8, relative paths) and what belongs in each. order: what they want, written down clearly for the coders: every wish, number, name and limit they gave, none left out and none added, without the repeats and detours of speech. \"\" when the text is already short and clear.
 
-Shape: {\"stack\": \"...\", \"folders\": [{\"path\": \"...\", \"purpose\": \"...\"}]}"
+Shape: {\"order\": \"...\", \"stack\": \"...\", \"folders\": [{\"path\": \"...\", \"purpose\": \"...\"}]}"
 }

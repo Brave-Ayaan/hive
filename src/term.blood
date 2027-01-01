@@ -1,0 +1,395 @@
+/// The real programs, each in a window of his own inside hive: Claude Code, Codex and two OpenCodes. They're what you'd
+/// see in your own terminal, and you can type in them. hive stays behind them: it starts a job in one (you see the
+/// prompt go in), and knows it's over when the answer file it asked for is there. It never presses a key for you, so it
+/// can't say yes to a question that's meant for you.
+namespace hive
+
+pub linear struct Term {
+    /// which window, 0 to 3, and which agent is in it
+    slot: u64
+    pty: pty.Pty
+    vt: vt.Terminal
+    snap: vt.Snapshot
+    rows: u64
+    cols: u64
+    /// the job hive gave it, 0 for none
+    job: u64 = 0
+    title: str = ""
+    /// when something last changed on it, and when you last typed in it
+    seen: u64
+    touched: u64 = 0
+    over: bool = false
+}
+pub const SLOTS: u64 = 4
+pub fn agent_in(slot: u64) -> u64 { if slot < 2 { slot } else { INTERN } }
+@derive(Copy) pub struct Box4 { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+pub fn App.term(a: App, slot: u64) -> Option<u64> {
+    for i in 0..a.terms.len_linear() { if a.terms[i].slot == slot { return .Some(i) } }
+    .None
+}
+fn Term.end(move t: Term) needs { World } { let Term { pty: p, .. } = move t; let _ = pty.Pty.kill_and_close(move p) }
+pub fn App.term_close(mut a: App, slot: u64) needs { World } {
+    if a.term(slot) is .Some(i) { if (try a.terms.swap_remove(i)) is .Ok(t) { t.end() } }
+    a.ui.dirty = true
+}
+/// Starts a program in a window, in place of what was there.
+pub fn App.term_open(mut a: App, slot: u64, p: Prog, args: Vec<str>, dir: str, extra: Vec<str>, title: str, job: u64 = 0) needs { World } fails { Trouble } {
+    a.term_close(slot)
+    let b = a.ui.boxes[slot]
+    let rows = if b.h > 4 { b.h - 2 } else { 24 }
+    let cols = if b.w > 12 { b.w - 2 } else { 90 }
+    let all: Vec<str> = []
+    for x in p.pre { all.push(x.clone()) }
+    for x in args { all.push(x.clone()) }
+    let more: Vec<str> = ["TERM=xterm-256color", "COLORTERM=truecolor"]
+    for x in extra { more.push(x.clone()) }
+    let vars: Vec<(str, str)> = []
+    for kv in env_with(a.env, more) { let i = kv.find("=") ?? kv.len(); if i < kv.len() { vars.push((kv[0..i].clone(), kv[i + 1..kv.len()].clone())) } }
+    let o = pty.SpawnOptions { cwd: dir.clone(), env: .Clear(vars), size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }
+    let h = pty.Pty.spawn(p.file, all, o) catch { std.sys.IoError { kind, .. } => fail Trouble { why: "can't start ${base_name(p.file)}: ${kind.message()}" } }
+    if !a.dir.is_empty() && !a.env.win { append(join(a.dir, "agents.txt"), "${h.process_id().raw()}\n") }
+    a.terms.push_linear(Term { slot, pty: move h, vt: vt.Terminal.new(rows, cols), snap: vt.Snapshot.empty(), rows, cols, job, title: title.clone(), seen: ms() })
+    a.ui.dirty = true
+}
+/// Takes what the programs have written and gives their questions to the terminal (colours, size) an answer.
+pub fn App.pump(mut a: App) needs { World } {
+    for i in 0..a.terms.len_linear() {
+        if a.terms[i].over { continue }
+        let b = std.bytes.Bytes.new()
+        for _ in 0..16 {
+            match try a.terms[i].pty.read_within(mut b, std.time.millis(0)) { .Ok(n) => { if n == 0 { break } }, .Err(_e) => { break } }
+        }
+        if b.len() > 0 {
+            a.terms[i].vt.feed(b.view_of())
+            a.terms[i].seen = ms()
+            if a.ui.page == 1 { a.ui.dirty = true }
+            let ev: Vec<vt.Event> = []
+            a.terms[i].vt.drain_events(mut ev)
+            for e in ev { if e is .Reply(r) { let _ = try a.terms[i].pty.write_all(r.view_of()) } }
+        } else if a.terms[i].pty.try_wait().is_some() { a.terms[i].over = true; a.ui.dirty = true }
+    }
+}
+fn App.fit_terms(mut a: App) needs { World } {
+    for i in 0..a.terms.len_linear() {
+        let b = a.ui.boxes[a.terms[i].slot]
+        if b.h < 4 || b.w < 12 || b.h - 2 == a.terms[i].rows && b.w - 2 == a.terms[i].cols { continue }
+        a.terms[i].rows = b.h - 2
+        a.terms[i].cols = b.w - 2
+        let (r, c) = (a.terms[i].rows, a.terms[i].cols)
+        a.terms[i].vt.resize(r, c)
+        let _ = try a.terms[i].pty.resize(pty.WinSize.new(r.to_u16(), c.to_u16()))
+    }
+}
+/// What's on a window right now, as text.
+pub fn App.screen(a: App, slot: u64) -> str {
+    let .Some(i) = a.term(slot) else { return "" }
+    let out: Vec<str> = []
+    for r in 0..a.terms[i].rows { let t = a.terms[i].vt.row_text(r).trim(); if !t.is_empty() { out.push(t) } }
+    std.text.join(out, "\n")
+}
+
+// ── what the windows run when hive has no job for them ──
+/// The free model OpenCode brings along, for the second intern. "" when there's none.
+pub fn App.free_second(mut a: App) -> str needs { World } {
+    if a.second_known || !a.has[INTERN] || !a.env.fake.is_empty() && a.env.fake != "live" { return a.second.clone() }
+    a.second_known = true
+    let want = a.cfg.agents.opencode.second.clone()
+    if want == "off" { return "" }
+    if want != "auto" && !want.is_empty() { a.second = want; return a.second.clone() }
+    let .Some(p) = program(a.env, a.cfg, INTERN) else { return "" }
+    let all = a.short(p, ["models", "opencode"], "", 40000).out.split_whitespace()
+    a.second = pick_free(all)
+    a.second.clone()
+}
+pub fn pick_free(all: Vec<str>) -> str {
+    for k in ["glm", "big-pickle", "deepseek", "mimo", "-free"] { for m in all { if m.starts_with("opencode/") && m.contains(k) && (m.ends_with("-free") || m == "opencode/big-pickle") { return m.clone() } } }
+    ""
+}
+/// Runs something short while the window stays alive.
+pub fn App.short(mut a: App, p: Prog, args: Vec<str>, say: str, limit: u64, clean_: bool = false) -> Ran needs { World } {
+    let c = command(a.env, p, args, a.env.tmp)
+    if clean_ { c.env = .Some(without_keys(a.env)) }
+    let k = Kid.start(c, say, limit) catch { std.sys.IoError { kind, .. } => return Ran { code: 0 - 1, err: kind.message() } }
+    let out: Vec<str> = []
+    while !k.poll(mut out) && !a.stop && !a.quit { a.tick(20) }
+    let r = Ran { code: k.code(), out: std.text.join(out, "\n"), err: k.errors() }
+    k.end()
+    r
+}
+/// Has he been signed in? Codex can say so itself, Claude is asked with his usage.
+pub fn App.codex_in(mut a: App) -> bool needs { World } {
+    let .Some(p) = program(a.env, a.cfg, CODEX) else { return false }
+    a.short(p, ["login", "status"], "", 20000).code == 0
+}
+/// The folders you've told Claude Code you trust. A trusted folder counts for what's in it too.
+pub fn trusted(e: Env, dir: str) -> bool needs { std.sys.Fs } {
+    let v = parse_json(read(join(e.home, ".claude.json"))) ?? std.json.Value.Null
+    let all = jsub(v, "projects")
+    let d = lower_path(dir)
+    for k in keys_of(all) { let p = lower_path(k); if jbool(jsub(all, k), "hasTrustDialogAccepted") && (d == p || d.starts_with(if p.ends_with("/") { p } else { "$p/" })) { return true } }
+    false
+}
+/// The plain program in its window, for you.
+pub fn App.term_idle(mut a: App, slot: u64) needs { World } {
+    let who = agent_in(slot)
+    if !a.has[who] || !a.cfg.agent(who).on { return }
+    let .Some(p) = program(a.env, a.cfg, who) else { return }
+    let dir = if a.root.is_empty() { a.env.conf.clone() } else { a.root.clone() }
+    let args: Vec<str> = []
+    let extra: Vec<str> = []
+    if who == CODEX { args = ["-C", dir.clone()] }
+    if who == INTERN {
+        let .Some((m, port)) = a.intern_model(slot) else { return }
+        args = [dir.clone(), "-m", m]
+        extra = ["OPENCODE_CONFIG_CONTENT=${intern_config(false, port, a.gate.pass, free_model(a.cfg))}"]
+    }
+    if who == CLAUDE { args = ["--permission-mode", a.cfg.agents.claude.mode.clone()] }
+    a.term_open(slot, p, args, dir, extra, "") catch { Trouble { why } => { a.ui.info = [why] } }
+}
+/// Model and gate for an intern's window: the third has Nemotron, the fourth OpenCode's own free model.
+pub fn App.intern_model(mut a: App, slot: u64) -> Option<(str, u64)> needs { World } {
+    if !a.cfg.agents.opencode.model.is_empty() { return .Some((a.cfg.agents.opencode.model.clone(), 0)) }
+    if slot != 3 && !a.key.is_empty() { if !a.gate.open() { return .None }; return .Some(("hivefree/${free_model(a.cfg)}", a.gate.port)) }
+    let m = a.free_second()
+    if slot != 3 || m.is_empty() { return .None }
+    .Some((m, 0))
+}
+/// Opens whatever isn't open yet. The first time you look at the page.
+pub fn App.terms_open(mut a: App) needs { World } {
+    for s in 0..SLOTS { if a.term(s).is_none() { a.term_idle(s) } }
+}
+
+// ── a job in a window ──
+/// The window where this job can be seen, or .None when it has to run behind the scenes: nobody's looking, the window
+/// is busy, you've just typed in it, or Claude would first have to ask whether you trust the folder.
+fn App.stage_for(mut a: App, who: u64, job: Job) -> Option<u64> needs { World } {
+    if !a.cfg.windows || !a.ui.on() || !a.env.fake.is_empty() && a.env.fake != "live" { return .None }
+    if who == CODEX && job.look { return .None } // his read-only mode can't write the answer down
+    if who == CLAUDE && !trusted(a.env, job.dir) { return .None }
+    let order: Vec<u64> = if who != INTERN { [who] } else if a.id % 2 == 0 { [2, 3] } else { [3, 2] }
+    for s in order {
+        if a.term(s) is .Some(i) { if !a.terms[i].over && (a.terms[i].job > 0 || ms() - a.terms[i].touched < 60000) { continue } }
+        if who == INTERN { if s == 3 && ms() < a.second_out { continue }; if a.intern_model(s).is_none() { continue } }
+        return .Some(s)
+    }
+    .None
+}
+/// What he reads first: the start of the order, so you can see what he's doing, and where the rest is.
+fn first_words(job: Job, id: u64) -> str {
+    let at = if (try job.prompt.rfind("\n---\n# ")) is .Ok(i) { i + 7 } else { 0 }
+    let t = job.prompt[at..job.prompt.len()].clone().trim()
+    "${head(t, 600)}\n\nThat's the start. The whole order is in .hive/orders/$id.md: read it first, then do it. At the very end write your answer to .hive/answers/$id.json, as the order says."
+}
+fn App.launch_live(mut a: App, slot: u64, who: u64, job: Job, limit: u64) -> bool needs { World } {
+    let .Some(p) = program(a.env, a.cfg, who) else { return false }
+    let id = a.id
+    let order = join(join(join(job.dir, ".hive"), "orders"), "$id.md")
+    let answer = join(join(join(job.dir, ".hive"), "answers"), "$id.json")
+    remove(answer)
+    let more = if job.look { "You only read: change no file except the answer." } else { "" }
+    if !write(order, "${job.prompt}\n\n---\nYour answer: when everything is done, write the file .hive/answers/$id.json. It holds only one JSON object that matches this schema, nothing else. $more\n${job.schema}\n") { return false }
+    let _ = try std.sys.Fs.make_dir_all(join(join(job.dir, ".hive"), "answers"))
+    let say = first_words(job, id)
+    let c = a.cfg.agent(who).clone()
+    let model = if job.model.is_empty() { c.model.clone() } else { job.model.clone() }
+    let effort = if job.effort.is_empty() { c.effort.clone() } else { job.effort.clone() }
+    let args: Vec<str> = []
+    let extra: Vec<str> = []
+    if who == CLAUDE {
+        args = [say, "--no-chrome", "--strict-mcp-config", "--permission-mode", if job.look { "dontAsk" } else { c.mode.clone() }, "--tools", if job.look { "Read,Glob,Grep,Write" } else { "Read,Glob,Grep,Edit,Write,Bash,PowerShell,WebFetch,WebSearch" }]
+        if job.look { args.push("--allowedTools"); args.push("Edit(.hive/answers/**)") }
+        if !model.is_empty() { args.push("--model"); args.push(model) }
+        if effort != "none" && !effort.is_empty() { args.push("--effort"); args.push(effort) }
+    } else if who == CODEX {
+        args = [say, "-a", "never", "-s", c.mode.clone(), "-C", job.dir.clone(), "-c", "features.multi_agent=false"]
+        if model != "auto" && !model.is_empty() { args.push("-m"); args.push(model) }
+        if effort != "none" && !effort.is_empty() { args.push("-c"); args.push("model_reasoning_effort=$effort") }
+    } else {
+        let .Some((m, port)) = a.intern_model(slot) else { return false }
+        args = [job.dir.clone(), "-m", m, "--prompt", say]
+        extra = ["OPENCODE_CONFIG_CONTENT=${intern_config(job.look, port, a.gate.pass, free_model(a.cfg), true)}"]
+    }
+    let title = if (try job.prompt.rfind("\n---\n# ")) is .Ok(i) { line(job.prompt[i + 7..job.prompt.len()].clone().split("\n")[0], 90) } else { "a job" }
+    a.term_open(slot, p, args, job.dir, extra, title, id) catch { Trouble { .. } => return false }
+    true
+}
+
+/// How a live job is going. True once it's over; `r` says how.
+fn App.poll_live(mut a: App, mut r: Run, slot: u64, mut acts: Vec<str>) -> bool needs { World } {
+    let here: Option<u64> = .None
+    if a.term(slot) is .Some(i) { if a.terms[i].job == r.id { here = .Some(i) } }
+    let .Some(i) = here else { r.error = "its window was closed"; return true }
+    let now = ms()
+    let quiet = now - a.terms[i].seen
+    if now > r.looked + 400 {
+        r.looked = now
+        if r.data.is_none() { if parse_json(read(r.answer)) is .Some(v) { if v.is_object() { r.data = .Some(v.clone()); r.got = now; acts.push("has answered") } } }
+    }
+    if r.data.is_some() && (quiet > 1500 || now - r.got > 15000) { return true }
+    if a.terms[i].over { r.error = "ended without an answer"; return true }
+    if now > r.peeked + 3000 { // a program that only keeps trying to reach its model isn't working
+        r.peeked = now
+        if std.text.ascii_lower_str(a.screen(slot)).contains("retrying in") { if r.stuck == 0 { r.stuck = now } } else { r.stuck = 0 }
+    }
+    if r.stuck > 0 && now - r.stuck > 120000 { r.error = "can't reach its model"; if slot == 3 { a.second_out = now + 1800000 }; return true }
+    if now > r.due { r.error = "took too long"; r.late = true; return true }
+    // everybody draws something while he works, so a still picture means he's waiting
+    if quiet > 20000 && !r.told && r.data.is_none() { r.told = true; acts.push("waiting in his window (alt+2)"); a.ui.bell = true }
+    if quiet < 5000 { r.told = false }
+    if quiet > 90000 && now - a.terms[i].touched > 300000 { r.error = "stopped without an answer"; return true }
+    false
+}
+pub fn App.poll_run(mut a: App, mut r: Run, mut acts: Vec<str>) -> bool needs { World } {
+    if r.slot is .Some(s) { a.poll_live(mut r, s, mut acts) } else { r.poll(mut acts) }
+}
+/// The window keeps showing what he did, and you can go on talking to him, until the next job needs it.
+pub fn App.finish_run(mut a: App, move r: Run, stopped: bool) -> Answer needs { World } {
+    let .Some(s) = r.slot else {
+        let second = r.second
+        let x = r.finish(stopped, !a.env.fake.is_empty())
+        if second && x.fault == .Limit { a.second_out = ms() + 1800000; if !a.key.is_empty() { x.fault = .Crash } }
+        return x
+    }
+    let text = a.screen(s)
+    if a.term(s) is .Some(i) {
+        if a.terms[i].job == r.id {
+            a.terms[i].job = 0
+            if r.data.is_none() && !a.terms[i].over { let _ = try a.terms[i].pty.write_all([27]) } // Esc: he stops, and you can see where he was
+        }
+    }
+    let Run { kid, data, error, answer, late, log, title, .. } = move r
+    std.Vec.drain_with(move kid) { move k => { k.end() } }
+    if !log.is_empty() { append(log, "\n── ${name_of(agent_in(s))} in his window: $title\n$text\n") }
+    remove(answer)
+    if stopped { return Answer { ok: false, fault: .Stopped, error: "stopped" } }
+    if data.is_some() { return Answer { ok: true, data } }
+    let end = tail(text, 1500)
+    let fault: Fault = if late { .Timeout } else if says_limit(end) { .Limit } else if says_auth(end) { .Auth } else { .Crash }
+    if s == 3 && fault == .Limit { a.second_out = ms() + 1800000; if !a.key.is_empty() { fault = .Crash } }
+    Answer { ok: false, fault, error }
+}
+
+// ── the page ──
+fn key_of(code: u32) -> Option<vt.Key> {
+    if code == terminal.KEY_ENTER { return .Some(.Enter) }
+    if code == terminal.KEY_TAB { return .Some(.Tab) }
+    if code == terminal.KEY_BACKSPACE { return .Some(.Backspace) }
+    if code == terminal.KEY_ESCAPE { return .Some(.Escape) }
+    if code == terminal.KEY_INSERT { return .Some(.Insert) }
+    if code == terminal.KEY_DELETE { return .Some(.Delete) }
+    if code == terminal.KEY_LEFT { return .Some(.Left) }
+    if code == terminal.KEY_RIGHT { return .Some(.Right) }
+    if code == terminal.KEY_UP { return .Some(.Up) }
+    if code == terminal.KEY_DOWN { return .Some(.Down) }
+    if code == terminal.KEY_HOME { return .Some(.Home) }
+    if code == terminal.KEY_END { return .Some(.End) }
+    if code == terminal.KEY_PAGE_UP { return .Some(.PageUp) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(.PageDown) }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some(.F((code - terminal.KEY_F1 + 1).to_u8())) }
+    if code >= 32 && (code < 0xE000 || code > 0xF8FF) { return .Some(.Char(code)) }
+    .None
+}
+pub fn mods_of(m: u8) -> vt.KeyMods { vt.KeyMods { shift: m & terminal.MOD_SHIFT != 0, alt: m & terminal.MOD_ALT != 0, ctrl: m & terminal.MOD_CTRL != 0 } }
+fn App.send(mut a: App, b: std.bytes.Bytes) needs { World } {
+    let .Some(i) = a.term(a.ui.focus) else { return }
+    if a.terms[i].over || b.len() == 0 { return }
+    a.terms[i].touched = ms()
+    a.terms[i].vt.scroll(.Bottom)
+    let _ = try a.terms[i].pty.write_all(b.view_of())
+}
+pub fn App.term_key(mut a: App, code: u32, mods: u8) needs { World } {
+    let gone = match a.term(a.ui.focus) { .Some(i) => a.terms[i].over, .None => true }
+    if gone { if code == terminal.KEY_ENTER { let s = a.ui.focus; a.term_idle(s) }; return }
+    let .Some(i) = a.term(a.ui.focus) else { return }
+    let .Some(k) = key_of(code) else { return }
+    let plain = mods & (terminal.MOD_CTRL | terminal.MOD_ALT) == 0 && code >= 32 && code != 127 && (code < 0xE000 || code > 0xF8FF)
+    let b = a.terms[i].vt.encode_key(vt.KeyEvent { key: k, mods: mods_of(mods), text: if plain { std.text.from_scalar(code) } else { "" } }, .None)
+    a.send(b)
+}
+pub fn App.term_paste(mut a: App, t: str) needs { World } { if a.term(a.ui.focus) is .Some(i) { let b = a.terms[i].vt.encode_paste(t); a.send(b) } }
+pub fn App.term_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64, mods: u8) needs { World } {
+    for s in 0..SLOTS {
+        let b = a.ui.boxes[s]
+        if b.w == 0 || col < b.x || row < b.y || col >= b.x + b.w || row >= b.y + b.h { continue }
+        if kind == terminal.MOUSE_PRESS { a.ui.focus = s; a.ui.dirty = true }
+        let .Some(i) = a.term(s) else { return }
+        if a.terms[i].over || col <= b.x || row <= b.y || col >= b.x + b.w - 1 || row >= b.y + b.h - 1 { return }
+        let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+        let but: vt.MouseButton = if kind == terminal.MOUSE_SCROLL_UP { .WheelUp } else if kind == terminal.MOUSE_SCROLL_DOWN { .WheelDown } else if kind == terminal.MOUSE_MOVE { .None } else { match button { 0 => .Left, 1 => .Middle, _ => .Right } }
+        let act: vt.MouseAction = if kind == terminal.MOUSE_RELEASE { .Release } else if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_MOVE { .Move } else { .Press }
+        let e = a.terms[i].vt.encode_mouse(vt.MouseEvent { button: but, action: act, mods: mods_of(mods), col: col - b.x - 1, row: row - b.y - 1 })
+        if e.len() > 0 { let _ = try a.terms[i].pty.write_all(e.view_of()) }
+        else if wheel { a.terms[i].vt.scroll(.Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { 0 - 3 })); a.ui.dirty = true }
+        return
+    }
+}
+fn paint(s: vt.Style) -> terminal.Style {
+    let at = s.attrs
+    if !(s.underline is .None) { at = at | 8 }
+    terminal.style_full(terminal.unpack_color(s.fg.raw()), terminal.unpack_color(s.bg.raw()), terminal.Attr { bits: at })
+}
+/// Where each window goes: four when there's room, else only the one you're in.
+fn App.lay(mut a: App, cols: u64, rows: u64) {
+    a.ui.boxes = [Box4 {}, Box4 {}, Box4 {}, Box4 {}, Box4 {}]
+    let h = rows - 2
+    if a.ui.big || cols < 100 || h < 20 { a.ui.boxes[a.ui.focus] = Box4 { x: 0, y: 1, w: cols, h }; return }
+    let l = cols / 2
+    let t = h / 2
+    a.ui.boxes = [Box4 { x: 0, y: 1, w: l, h: t }, Box4 { x: l, y: 1, w: cols - l, h: t }, Box4 { x: 0, y: 1 + t, w: l, h: h - t }, Box4 { x: l, y: 1 + t, w: cols - l, h: h - t }, Box4 {}]
+}
+fn App.left_of(a: App, who: u64) -> str {
+    if who == INTERN { return "free" }
+    let .Some(f) = fullest(a.uses[who].w) else { return "" }
+    "${round(100.0 - f.percent)}% left"
+}
+pub fn App.draw_terms(mut a: App, cols: u64, rows: u64) needs { World } {
+    a.lay(cols, rows)
+    a.fit_terms()
+    terminal.hide_cursor(mut a.ui.scr[0].grid)
+    for s in 0..SLOTS {
+        let b = a.ui.boxes[s]
+        if b.w < 12 || b.h < 4 { continue }
+        let who = agent_in(s)
+        let on = a.ui.focus == s
+        let edge = if on { c_pink() } else { c_line() }
+        terminal.draw_box(mut a.ui.scr[0].grid, terminal.rect(b.x, b.y, b.w, b.h), .Rounded, edge)
+        let at = a.term(s)
+        let name = match s { 0 => "Claude Code", 1 => "Codex", 2 => "OpenCode · Nemotron", _ => if a.second.is_empty() { "OpenCode · second intern" } else { "OpenCode · ${base_name(a.second)}" } }
+        let l: Vec<Seg> = [seg(" ", edge), seg(name, if on { bold(c_hi()) } else { c_text() })]
+        if at is .Some(i) { if a.terms[i].job > 0 { l.push(seg(" ◂ hive: ", c_pink())); l.push(seg(a.terms[i].title, c_dim())) } else if ms() - a.terms[i].touched < 60000 && a.terms[i].touched > 0 { l.push(seg(" · you", c_dim())) } }
+        l.push(seg(" ", edge))
+        let r = a.left_of(who)
+        let rw = if r.is_empty() { 0 } else { r.str_width() + 2 }
+        put_line(mut a.ui.scr[0].grid, b.x + 2, b.y, if b.w > rw + 6 { b.w - rw - 6 } else { b.w - 4 }, l)
+        if rw > 0 && b.w > rw + 30 { put_line(mut a.ui.scr[0].grid, b.x + b.w - rw - 2, b.y, rw, [seg(" $r ", c_dim())]) }
+        let .Some(i) = at else {
+            let t = if !a.cfg.agent(who).on { "Off. /agents ${name_of(who)} on" } else if !a.has[who] { "Not installed. Type /setup on the hive page." } else if s == 2 && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() { "Nemotron needs a free NVIDIA key: /key on the hive page." } else if s == 3 && a.second.is_empty() && a.second_known { "OpenCode has no free model of its own right now." } else { "Enter starts it." }
+            let y = b.y + 1
+            for x in wrap(t, b.w - 4) { if y < b.y + b.h - 1 { put_line(mut a.ui.scr[0].grid, b.x + 2, y, b.w - 4, [seg(x, c_low())]); y += 1 } }
+            continue
+        }
+        let sn = a.terms[i].vt.snapshot()
+        for y in 0..std.num.min(sn.rows.len(), b.h - 2) {
+            for sp in sn.rows[y].bg_spans {
+                let k = std.num.min(sp.end_col, b.w - 2)
+                if sp.start_col < k { let st = terminal.style_fg_bg(.Default, match sp.color { .Default => .Default, .Indexed(n) => terminal.Color.Palette { idx: n }, .Rgb { r, g, b: bb } => terminal.Color.Rgb { r, g, b: bb } }); let _ = terminal.put_str(mut a.ui.scr[0].grid, b.x + 1 + sp.start_col, b.y + 1 + y, " ".repeat(k - sp.start_col), st) }
+            }
+            for c in sn.rows[y].runs { if c.start_col < b.w - 2 { let _ = terminal.put_str_clipped(mut a.ui.scr[0].grid, b.x + 1 + c.start_col, b.y + 1 + y, b.w - 2 - c.start_col, c.text, paint(c.style)) } }
+        }
+        if a.terms[i].over { put_line(mut a.ui.scr[0].grid, b.x + 2, b.y + b.h - 1, b.w - 4, [seg(" closed · Enter starts it again ", c_pink())]) }
+        else if on { if sn.cursor is .Visible { row, col, .. } { if row < b.h - 2 && col < b.w - 2 { terminal.set_cursor(mut a.ui.scr[0].grid, b.x + 1 + col, b.y + 1 + row, true) } } }
+    }
+    let f: Vec<Seg> = [seg("alt+1", c_pink()), seg(" hive   ", c_dim()), seg("click or alt+n", c_pink()), seg(" next window   ", c_dim()), seg("alt+f", c_pink()), seg(" one big   ", c_dim()), seg(if a.s.mode == "running" { "hive is working behind these. Everything else you type goes to the window." } else { "everything else you type goes to the window" }, c_low())]
+    put_line(mut a.ui.scr[0].grid, 1, rows - 1, cols - 2, f)
+}
+
+test "picks a free model that OpenCode brings along" {
+    assert pick_free(["opencode/claude-opus", "opencode/mimo-v2-free", "opencode/big-pickle"]) == "opencode/big-pickle"
+    assert pick_free(["opencode/new-thing-free", "anthropic/x-free"]) == "opencode/new-thing-free"
+    assert pick_free(["opencode/gpt"]) == ""
+}
+test "the first words show the job and where the rest is" {
+    let t = first_words(Job { prompt: "rules\n---\nmemory\n---\n# build #3: the list\n\nWrite it.", schema: "", dir: "", hive: "" }, 7)
+    assert t.starts_with("build #3: the list") && t.contains(".hive/orders/7.md") && !t.contains("memory")
+}

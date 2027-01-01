@@ -41,10 +41,16 @@ pub struct Ui {
     /// lines you entered, waiting for the job to be over
     todo: Vec<str>
     pub all_night: bool = false
+    /// 0 is hive, 1 is the windows
+    page: u64 = 0
+    focus: u64 = 0
+    big: bool = false
+    opening: bool = false
+    boxes: [Box4; 5]
 }
-pub fn Ui.none() -> Ui { Ui { host: [], scr: [], input: [], past: [], info: [], recents: [], todo: [] } }
+pub fn Ui.none() -> Ui { Ui { host: [], scr: [], input: [], past: [], info: [], recents: [], todo: [], boxes: [Box4 {}, Box4 {}, Box4 {}, Box4 {}, Box4 {}] } }
 pub fn Ui.open() -> Ui needs { World } fails { Trouble } {
-    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: true })
     if !h.is_tty() { let _ = terminal.Host.close(move h); fail Trouble { why: "hive needs a terminal. Without a window: hive run \"…\" --yes" } }
     let z = h.size()
     let u = Ui.none()
@@ -285,6 +291,7 @@ fn App.welcome(mut a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
 }
 fn say2(q: str, help: str, w: u64) -> Vec<Vec<Seg>> { let o: Vec<Vec<Seg>> = []; for l in wrap(q, w - 2) { o.push([seg(l, c_hi())]) }; o.push([seg(help, c_dim())]); o }
 
+fn tab(on: bool, t: str) -> Seg { seg(t, if on { bold(c_hi()) } else { c_low() }) }
 fn App.draw(mut a: App) needs { World } {
     let cols = a.ui.scr[0].cols.to_u64()
     let rows_ = a.ui.scr[0].rows.to_u64()
@@ -292,11 +299,12 @@ fn App.draw(mut a: App) needs { World } {
     terminal.clear(mut a.ui.scr[0].grid)
     let w = cols - 2
     let y: u64 = 0
-    let top: Vec<Seg> = [seg("⬢ ", c_pink()), seg("hive", bold(c_hi())), seg("  ${if a.root.is_empty() { "no project yet" } else { a.root.clone() }}", c_dim())]
+    let top: Vec<Seg> = [seg("⬢ ", c_pink()), tab(a.ui.page == 0, "1 hive"), seg("   ", c_low()), tab(a.ui.page == 1, "2 terminals"), seg("   ${if a.root.is_empty() { "no project yet" } else { a.root.clone() }}", c_dim())]
     let uu: Vec<Seg> = if a.uuc.total is .Some(t) { [seg("  total ", c_dim()), seg(kilo(about(t)), bold(c_hi())), seg(" UUC", c_pink()), seg(" left", c_dim())] } else { [] }
     let uw = wide(uu)
     put_line(mut a.ui.scr[0].grid, 1, 0, if w > uw { w - uw } else { w }, top)
     if w > uw + 10 { put_line(mut a.ui.scr[0].grid, 1 + w - uw, 0, uw, uu) }
+    if a.ui.page == 1 { a.draw_terms(cols, rows_); if !a.ui.info.is_empty() { put_line(mut a.ui.scr[0].grid, 1, rows_ - 1, w, [seg(a.ui.info[0], c_pink()), seg(" ".repeat(w), c_low())]) }; return }
     y = 1
     if !a.root.is_empty() && (a.busy() || a.n.stage == "end" && a.s.ended && !a.n.done.is_empty()) { let s = a.stages(); put_line(mut a.ui.scr[0].grid, 1, 1, w, s); y = 2 }
     let foot: Vec<Vec<Seg>> = []
@@ -334,7 +342,7 @@ fn App.draw(mut a: App) needs { World } {
     y += m
     for l in foot { put_line(mut a.ui.scr[0].grid, 1, y, w, l); y += 1 }
     let lv = level_index(a.cfg.speed) ?? 0
-    let tag: Vec<Seg> = [seg(" ", c_line()), seg("▰".repeat(lv + 1), c_pink()), seg("▱".repeat(4 - lv), c_line()), seg(" ${a.cfg.speed}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), if a.auto_on() || a.auto_next > 0 { seg("full permission", c_pink()) } else { seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }) }, seg(if a.auto_on() { " · ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())]
+    let tag: Vec<Seg> = [seg(" ", c_line()), seg(if a.cfg.dynamic { "▰▰▰▰▰" } else { "▰".repeat(lv + 1) }, c_pink()), seg(if a.cfg.dynamic { "" } else { "▱".repeat(4 - lv) }, c_line()), seg(" ${if a.cfg.dynamic { "dynamic" } else { a.cfg.speed.clone() }}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), if a.auto_on() || a.auto_next > 0 { seg("full permission", c_pink()) } else { seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }) }, seg(if a.auto_on() { " · ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())]
     let tw = wide(tag)
     put_line(mut a.ui.scr[0].grid, 1, rows_ - 2, w, [seg("─".repeat(w), c_line())])
     if w > tw + 2 { put_line(mut a.ui.scr[0].grid, w - tw, rows_ - 2, tw, tag) }
@@ -380,11 +388,21 @@ pub fn App.window(mut a: App, wait: u64) needs { World } {
         let ev = a.ui.scr[0].read_event(b.view_of()[0..n.to_u64()])
         match ev {
             .None => { break }
-            .Key { code, mods, kind, .. } => { if kind != terminal.KEY_RELEASE { a.key_(code, mods); a.ui.dirty = true } }
+            .Key { code, mods, kind, .. } => { if kind != terminal.KEY_RELEASE { if !a.page_key(code, mods) { if a.ui.page == 1 { a.term_key(code, mods) } else { a.key_(code, mods) } }; a.ui.dirty = true } }
             .Paste { span: sp } => {
                 let t = std.text.from_utf8_lossy(a.ui.scr[0].rx.view_of()[sp.off.to_u64()..(sp.off + sp.len).to_u64()].to_vec())
-                a.ui.type_(t)
+                if a.ui.page == 1 { a.term_paste(t) } else { a.ui.type_(t) }
                 a.ui.dirty = true
+            }
+            .Mouse { kind, button, col, row, mods, .. } => {
+                if row == 0 { if kind == terminal.MOUSE_PRESS { if col >= 3 && col < 11 { a.show_page(0) } else if col >= 11 && col < 26 { a.show_page(1) } } }
+                else if a.ui.page == 1 { a.term_mouse(kind, button, col.to_u64(), row.to_u64(), mods) }
+                else if kind == terminal.MOUSE_PRESS && !a.root.is_empty() && a.ui.slide.is_none() {
+                    // a click on an agent shows his real window
+                    let c = a.ui.scr[0].cols.to_u64()
+                    let h = a.ui.scr[0].rows.to_u64()
+                    if c >= 90 && a.ui.zoom.is_none() && row.to_u64() > 2 && row.to_u64() + 5 < h { let s: u64 = (if row.to_u64() * 2 > h - 3 { 2 } else { 0 }) + (if col.to_u64() * 2 > c { 1 } else { 0 }); if s < 3 { a.ui.focus = s; a.show_page(1) } }
+                }
             }
             .Resize { .. } => { a.ui.dirty = true }
             _ => {}
@@ -398,6 +416,22 @@ fn Ui.type_(mut u: Ui, t: str) {
 fn Ui.clear(mut u: Ui) { u.input = []; u.cur = 0 }
 fn Ui.fill_in(mut u: Ui, t: str) { u.clear(); u.type_(t) }
 
+pub fn App.show_page(mut a: App, p: u64) needs { World } {
+    a.ui.page = p
+    a.ui.dirty = true
+    if p == 1 && a.env.fake.is_empty() || p == 1 && a.env.fake == "live" { a.ui.opening = true }
+}
+/// The keys that work on both pages.
+fn App.page_key(mut a: App, code: u32, mods: u8) -> bool needs { World } {
+    if code == terminal.KEY_F1 { a.show_page(1 - a.ui.page); return true }
+    if mods & terminal.MOD_ALT == 0 || mods & terminal.MOD_CTRL != 0 { return false }
+    if code == 49 { a.show_page(0); return true }
+    if code == 50 { a.show_page(1); return true }
+    if a.ui.page != 1 { return false }
+    if code == 110 { a.ui.focus = (a.ui.focus + 1) % SLOTS; return true }
+    if code == 102 { a.ui.big = !a.ui.big; return true }
+    false
+}
 fn App.key_(mut a: App, code: u32, mods: u8) needs { World } {
     let ctrl = mods & terminal.MOD_CTRL != 0
     let shift = mods & terminal.MOD_SHIFT != 0
@@ -454,6 +488,7 @@ fn App.key_(mut a: App, code: u32, mods: u8) needs { World } {
 pub fn App.speed(mut a: App, name: str) needs { World } {
     let .Some(i) = level_index(name) else { a.ui.info = ["speeds: low, medium, high, ultra, max"]; return }
     a.cfg.speed = name.clone()
+    a.cfg.dynamic = false
     a.cfg.save(a.env)
     a.ui.info = ["Speed: $name. ${level(i).does}"]
     if a.s.mode == "running" { a.ui.info.push("It counts from the next step on.") }
@@ -476,9 +511,28 @@ fn App.enter(mut a: App) needs { World } {
             "Ctrl+S opens the speed slider: from one careful agent to a swarm.",
             "Tab shows one agent big, then the next. Esc goes back. Whatever you type during a job becomes a task.",
             "/auto [hours], or \"you have full permission, don't ask me anything\": it decides everything and keeps working until then. /auto off ends it.",
+            "/setup installs and signs in what's missing · /login claude|codex · /dynamic as many helpers as your usage has room for",
+            "alt+2 the real Claude, Codex and OpenCode windows, where you can type too · alt+1 back here · /windows off hides the jobs there",
+            "/usage what's left · /usage claude 40 62 when hive can't read it",
             "/stop pause · Enter go on · /undo the files as they were · /open a recent project · /new [name] another one · /quit",
             "/uuc how much work everyone has left · /speed low … max · /agents claude|codex|opencode on|off · /key your free NVIDIA key"] }
         "/uuc" => { a.ui.info = a.uuc.table(a.cfg) }
+        "/usage" => {
+            let who: Option<u64> = if w.len() > 2 { match std.text.ascii_lower_str(w[1]) { "claude" => .Some(CLAUDE), "codex" => .Some(CODEX), _ => .None } } else { .None }
+            if who is .Some(k) {
+                let n: Vec<f64> = []
+                for x in w.slice(2, w.len()) { let v: Option<f64> = try std.num.parse_f64(x.replace("%", "")); if v is .Some(y) { n.push(y) } }
+                if n.is_empty() { a.ui.info = ["Like this: /usage claude 40 62  (used in this session, and this week)"] } else { a.tell_usage(k, n); a.ui.info = a.uuc.table(a.cfg) }
+            } else if run { a.ui.info = a.uuc.table(a.cfg) } else { a.ui.todo.push(t) }
+        }
+        "/terminals" | "/term" => { a.show_page(1) }
+        "/dynamic" => {
+            a.cfg.dynamic = !(w.len() > 1 && w[1] == "off") && !(w.len() == 1 && a.cfg.dynamic)
+            a.cfg.save(a.env)
+            a.crew_was = [9, 9, 9]
+            a.ui.info = [if a.cfg.dynamic { "Dynamic: lots of helpers while there's a lot of usage left, fewer as it runs low, and a last push just before the 5 hours start over. Nobody is cut off in the middle. /dynamic off ends it." } else { "Dynamic is off. Speed: ${a.cfg.speed}." }]
+        }
+        "/windows" => { if w.len() > 1 { a.cfg.windows = w[1] != "off"; a.cfg.save(a.env) }; a.ui.info = [if a.cfg.windows { "Jobs run in the real windows when they can (alt+2). /windows off keeps them behind the scenes." } else { "Jobs run behind the scenes. /windows on shows them in the real windows." }] }
         "/speed" => { if w.len() > 1 { let s = std.text.ascii_lower_str(w[1]); a.speed(s) } else { a.ui.slide = .Some(level_index(a.cfg.speed) ?? 0) } }
         "/agents" => {
             if w.len() > 2 {
@@ -516,7 +570,9 @@ fn App.enter(mut a: App) needs { World } {
 pub fn App.loop_(mut a: App) needs { World } {
     a.ui.all_night = a.cfg.mode != "quick"
     a.tick(0)
-    for w in [CLAUDE, CODEX] { if a.has[w] && a.cfg.agent(w).on && !a.quit { a.usage(w) } }
+    if a.env.had_key { a.ui.info = ["An ANTHROPIC_API_KEY is set on this PC. hive leaves it out, so Claude runs on your plan."] }
+    if a.has[CODEX] && a.cfg.agent(CODEX).on && a.env.fake.is_empty() { if !a.codex_in() && !a.quit { a.bench[CODEX] = Bench { why: "not signed in" } } }
+    for w in [CLAUDE, CODEX] { if a.usable(w) && !a.quit { a.usage(w) } }
     while !a.quit {
         a.stop = false
         if a.ui.todo.is_empty() {
@@ -549,6 +605,18 @@ fn App.act_(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
             match r { .Ok(_v) => { a.ui.info = ["The key works. It's saved, ${save_key(a.env, rest)}."] }, .Err(e) => { a.key = old; a.ui.info = ["$e. The key isn't saved."] } }
         }
         "/drop" => { a.n = Night {}; a.s.mode = "idle"; a.s.ended = false; a.s.note = ""; a.say(HUB, "job dropped, the files stay as they are"); a.save() }
+        "/setup" => { a.setup() }
+        "/login" => { let t2 = a.login(if rest.starts_with("codex") { CODEX } else { CLAUDE }); a.ui.page = 0; a.ui.info = [t2] }
+        "/usage" => {
+            a.act[HUB] = "asking how much is left"
+            a.way = 0
+            a.screen_at = 0
+            for k in [CLAUDE, CODEX] { a.uses[k].at = 0; if a.usable(k) { a.usage(k) } }
+            a.act[HUB] = ""
+            let out = a.uuc.table(a.cfg)
+            if a.uses[CLAUDE].known { out.push("Claude's number comes from ${WAYS[a.how]}.") }
+            a.ui.info = out
+        }
         "/more" => { a.go_on()? }
         "/undo" => { if a.root.is_empty() { fail Trouble { why: "no project is open" } }; let r = a.undo()?; a.ui.info = [r] }
         "/new" => { let name = if rest.is_empty() { "project" } else { rest.clone() }; a.leave(); let p = new_project(a.cfg, name)?; a.open(p)? }
@@ -580,8 +648,8 @@ pub fn App.job(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
     for w in 0..3u64 { if a.has[w] && a.cfg.agent(w).on { some = true } }
     if !some { fail Trouble { why: "no agent is installed. hive doctor shows what's missing" } }
     let night = a.auto_next > 0 || a.auto_on() || (if a.plain { a.cfg.mode == "night" } else { a.ui.all_night })
-    if !a.fast() && !a.has[INTERN] && a.env.fake.is_empty() { fail Trouble { why: "at low speed the intern writes the code, and OpenCode isn't installed: npm install -g opencode-ai. Or pick high speed (Ctrl+S)." } }
-    if !a.fast() && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() { fail Trouble { why: "at low speed the free intern writes the code, and he needs an NVIDIA key first: /key. Or pick high speed (Ctrl+S)." } }
+    if !a.fast() && !a.has[INTERN] && a.env.fake.is_empty() { fail Trouble { why: "at low speed the intern writes the code, and OpenCode isn't installed: /setup does that. Or pick high speed (Ctrl+S)." } }
+    if !a.fast() && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() && a.free_second().is_empty() { fail Trouble { why: "at low speed the free intern writes the code, and he needs an NVIDIA key first: /key. Or pick high speed (Ctrl+S)." } }
     if a.root.is_empty() { let p = new_project(a.cfg, guess_name(t))?; a.open(p)? }
     a.stop = false
     if !night { if a.quick(t)? { return } }

@@ -156,13 +156,17 @@ pub fn sweep(e: Env) needs { std.sys.Process, std.sys.Fs } {
         let at = d.name.rfind("-") catch { NotFound { .. } => continue }
         let pid = std.num.parse_u64(d.name[at + 1..d.name.len()].clone()) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
         if (try std.sys.Process.kill(pid, 0)).is_ok() { continue }
-        let dir = join(root, d.name)
-        let clear = true
-        for c in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
-            let p = join(dir, c.name)
-            let k = Copy { dir: p.clone(), links: [join(p, "node_modules"), join(p, ".venv")] }
-            if !k.unlink(e.win) { clear = false }
-        }
-        if clear { let _ = try std.sys.Fs.remove_tree(dir) }
+        clear_work(e, join(root, d.name))
     }
+}
+/// Deletes copies left behind, links first.
+pub fn clear_work(e: Env, dir: str) needs { std.sys.Process, std.sys.Fs } {
+    if !exists(dir) { return }
+    let clear = true
+    for c in std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>() {
+        let p = join(dir, c.name)
+        let k = Copy { dir: p.clone(), links: [join(p, "node_modules"), join(p, ".venv")] }
+        if !k.unlink(e.win) { clear = false }
+    }
+    if clear { let _ = try std.sys.Fs.remove_tree(dir) }
 }

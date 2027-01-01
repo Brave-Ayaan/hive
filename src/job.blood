@@ -9,7 +9,7 @@ fn App.snap(a: App) -> view Snaps { a.snaps[0] }
 fn chain_of(xs: [u64]) -> Vec<u64> { xs.to_vec() }
 
 /// Who writes code, in order.
-fn App.hands(a: App) -> Vec<u64> { if a.fast() && a.lv().crew[CLAUDE] > 0 { [CLAUDE, CODEX, INTERN] } else if a.fast() { [INTERN, CODEX, CLAUDE] } else { [INTERN] } }
+fn App.hands(a: App) -> Vec<u64> needs { World } { if a.fast() && a.lv().crew[CLAUDE] > 0 { [CLAUDE, CODEX, INTERN] } else if a.fast() { [INTERN, CODEX, CLAUDE] } else { [INTERN] } }
 
 pub struct Changed { ok: bool, before: str = "", data: Option<std.json.Value> = .None }
 /// One change by an agent, kept only if the app still works afterwards.
@@ -111,12 +111,14 @@ pub fn App.begin(mut a: App, idea: str, short: bool) needs { World } fails { Hal
 /// The free model picks the basics, so Claude doesn't have to spend on it.
 fn App.structure(mut a: App) needs { World } fails { Halt } {
     if a.key.is_empty() || !a.env.fake.is_empty() || !a.code().is_empty() { return }
-    a.act[HUB] = "the free model picks folders and tools"
+    a.act[HUB] = "the free model writes down what you want"
     let r = a.brain(p_structure(a.n.idea, a.tree(), a.env.win))
     a.act[HUB] = ""
     check_(a)?
     let .Ok(v) = r else { return }
     a.n.stack = line(jstr(v, "stack"), 300)
+    let order = jstr(v, "order").trim()
+    if order.len() > 20 && order.len() < a.n.idea.len() { a.n.brief = clip(order, 8000); a.say(HUB, "the free model wrote down what you want, short and clear") }
     for f in jlist(v, "folders") {
         let rel = line(jstr(f, "path"), 120).replace("\\", "/")
         while rel.starts_with("./") || rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
@@ -234,7 +236,7 @@ fn App.speed_note(mut a: App) -> str needs { World } {
 fn App.do_design(mut a: App) needs { World } fails { Halt, Trouble } {
     if !a.n.check.is_empty() && !a.code().is_empty() { let c = a.test()?; a.n.green = c.ok }
     let speed = a.speed_note()
-    let body = p_design(a.tree(), a.env.win, speed)
+    let body = "${p_design(a.tree(), a.env.win, speed)}${if a.n.brief.is_empty() { "" } else { "\n\nWhat the user said, in their own words (dictated). It wins over the short version above:\n${clip(a.n.idea, 12000)}" }}"
     let r = a.ask([CLAUDE, CODEX, INTERN], Ask { title: "design the app", body, schema: S_DESIGN.clone(), look: true, big: true })?
     let .Some((who, d)) = r else { fail Trouble { why: "nobody could write the design" } }
     a.take(d)?
@@ -544,7 +546,14 @@ fn App.do_speed(mut a: App) needs { World } fails { Halt, Trouble } {
     let _ = a.snap().take("speed")?
     if a.snap().changed(r.before).is_empty() { return }
     let (mid, best) = a.timed()?
-    if mid > 0 && mid * 100 < a.n.base * 97 && best < a.n.best {
+    let won = mid > 0 && mid * 100 < a.n.base * 97 && best < a.n.best
+    if won { // a busy PC can make anything look faster once
+        let (again, low) = a.timed()?
+        won = again > 0 && again * 100 < a.n.base * 97
+        mid = std.num.max(mid, again)
+        best = std.num.min(best, std.num.max(low, 1))
+    }
+    if won {
         a.say(INTERN, "$f: ${a.n.base} → $mid ms", ALL)
         a.n.base = mid
         a.n.best = best

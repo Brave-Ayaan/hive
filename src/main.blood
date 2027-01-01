@@ -8,6 +8,7 @@ hive new [name]            start a new project
 hive run \"…\" --yes         one job without the window (--night, --speed low|medium|high|ultra|max)
 hive run \"…\" --yes --auto 8   full permission for 8 hours: never asks, waits out limits, keeps improving it
 hive undo                  put the files back as they were before the last job
+hive usage                 every way hive can read what's left of Claude, and which ones work
 hive uuc                   how much work Claude and Codex have left, in lines of code
 hive key                   save your free NVIDIA key (typed hidden)
 hive setup                 put hive on your PATH, and /hive into Claude Code
@@ -192,6 +193,14 @@ pub fn main() -> u8 {
                 for w in [CLAUDE, CODEX] { if a.has[w] && a.cfg.agent(w).on { a.usage(w) } }
                 a.count()
                 for l in a.uuc.table(a.cfg) { p(l) }
+                a.end()
+                0
+            }
+            "usage" => {
+                let a = App.new(move e, move c, Ui.none())
+                let out: Vec<str> = []
+                a.usage_report(mut out)
+                for l in out { p(l) }
                 a.end()
                 0
             }

@@ -6,6 +6,14 @@ fn Score.ok(mut s: Score, good: bool, what: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out("${if good { "✓" } else { "✗" }} $what\n")
     if !good { s.bad += 1 }
 }
+/// What happened last, for when something didn't work.
+fn tell(a: App) needs { std.sys.Stdio } {
+    for i in (if a.feed.len() > 25 { a.feed.len() - 25 } else { 0 })..a.feed.len() { say_("    ${who_line(a.feed[i].from, a.feed[i].to)}: ${line(a.feed[i].text, 200)}") }
+    for w in 0..3u64 {
+        if !a.bench[w].why.is_empty() { say_("    ${label(w)} is ${a.bench[w].why}") }
+        for r in a.panes[w] { if r.kind == .Bad { say_("    ${label(w)} ✗ ${r.text} ${r.now}") } }
+    }
+}
 fn say_(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$t\n") }
 
 fn job_in(e0: Env, mode: str, speed: str, dir: str) -> App needs { World } fails { Trouble } {
@@ -57,6 +65,7 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(q && exists(join(root, "src/blue.js")) && a.s.note.starts_with("Done in"), "a small change is one quick step")
         let u = try a.undo()
         s.ok(u.is_ok() && !exists(join(root, "src/blue.js")) && read(join(root, "mine.txt")) == "yours\r\n", "undo takes it back and leaves your files alone")
+        if s.bad > 0 { tell(a) }
         a.end()
 
         say_("\nA whole pretend night…\n")
@@ -79,6 +88,7 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(more_.is_ok() && b.n.stage == "end" && b.n.turn == 1 && exists(join(root2, "src/extra.js")) && heard(b, "nothing left that's worth doing"), "with full permission it finds more to do by itself, and stops when there's nothing left")
         let u2 = try b.undo()
         s.ok(u2.is_ok() && !exists(join(root2, "src/extra.js")) && exists(join(root2, "src/tenx.js")), "undo takes back only what it did on its own")
+        if s.bad > 0 { tell(b) }
         b.end()
     } catch { Trouble { why } => { s.ok(false, why) } }
     let _ = try std.sys.Fs.remove_tree(base)

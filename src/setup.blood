@@ -1,0 +1,77 @@
+/// /setup: installs what's missing, signs you in, and asks for the free key. You see every command in its window.
+namespace hive
+
+/// npm itself. On Windows `npm` is a script hive can't read, so it takes what's behind it.
+fn npm(e: Env) -> Option<Prog> needs { std.sys.Fs } {
+    let node = on_path(e, "node")?
+    let dir = std.path.parent_in(std.path.host_flavor(), node) ?? ""
+    for d in [join(join(dir, "node_modules"), "npm"), join(join(join(dir, ".."), "lib"), "node_modules/npm")] { let f = join(join(d, "bin"), "npm-cli.js"); if exists(f) { return .Some(Prog { file: node, pre: [f] }) } }
+    if e.win { return .None }
+    .Some(Prog { file: on_path(e, "npm")? })
+}
+fn package(who: u64) -> str { match who { 0 => "@anthropic-ai/claude-code", 1 => "@openai/codex", _ => "opencode-ai" } }
+
+/// Shows a window and waits until the program in it is done, or you go back to the hive page.
+fn App.watch(mut a: App, slot: u64, what: str) needs { World } {
+    a.ui.page = 1
+    a.ui.focus = slot
+    a.ui.info = ["$what   (alt+1 goes back)"]
+    while !a.quit && a.ui.page == 1 {
+        a.tick(50)
+        if a.term(slot) is .Some(i) { if a.terms[i].over { break } } else { break }
+    }
+    a.ui.info = []
+}
+pub fn App.install(mut a: App, who: u64) -> str needs { World } {
+    let .Some(n) = npm(a.env) else { return "${label(who)} needs Node first: winget install OpenJS.NodeJS.LTS, then open a new terminal" }
+    let dir = a.env.conf.clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    a.term_open(who, n, ["install", "-g", package(who)], dir, [], "installing ${package(who)}") catch { Trouble { why } => return why }
+    a.watch(who, "Installing ${package(who)}")
+    a.has[who] = program(a.env, a.cfg, who).is_some()
+    a.term_close(who)
+    if a.has[who] { a.bench[who] = Bench {}; "${label(who)} is installed" } else { "${label(who)} didn't install. Try it yourself: npm install -g ${package(who)}" }
+}
+pub fn App.login(mut a: App, who: u64) -> str needs { World } {
+    let .Some(p) = program(a.env, a.cfg, who) else { return "${label(who)} isn't installed. /setup does that" }
+    let dir = if a.root.is_empty() { a.env.conf.clone() } else { a.root.clone() }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    if who == CODEX {
+        a.term_open(1, p, ["login"], dir, [], "signing in") catch { Trouble { why } => return why }
+        a.watch(1, "Sign in to Codex in the browser that opens")
+        let ok = a.codex_in()
+        a.term_close(1)
+        if ok { a.bench[CODEX] = Bench {}; a.usage(CODEX) }
+        return if ok { "Codex is signed in" } else { "Codex still isn't signed in. /login codex tries again" }
+    }
+    if who == CLAUDE {
+        a.term_idle(0)
+        a.ui.page = 1
+        a.ui.focus = 0
+        a.ui.info = ["Sign in, and say whether you trust this folder. Then alt+1 goes back"]
+        while !a.quit && a.ui.page == 1 { a.tick(50) }
+        a.ui.info = []
+        a.bench[CLAUDE] = Bench {}
+        a.usage(CLAUDE)
+        return if a.uses[CLAUDE].known { "Claude is signed in" } else { "Claude: no usage to see yet" }
+    }
+    "the intern needs no sign-in, only a key: /key"
+}
+pub fn App.setup(mut a: App) needs { World } {
+    let done: Vec<str> = []
+    for w in 0..3u64 { if !a.has[w] && !a.quit { done.push(a.install(w)) } }
+    if a.has[CODEX] && !a.quit { a.act[HUB] = "checking Codex"; if !a.codex_in() { done.push(a.login(CODEX)) }; a.act[HUB] = "" }
+    if a.has[CLAUDE] && !a.quit {
+        a.act[HUB] = "checking Claude"
+        a.usage(CLAUDE)
+        a.act[HUB] = ""
+        if !a.uses[CLAUDE].known || !a.root.is_empty() && !trusted(a.env, a.root) { done.push(a.login(CLAUDE)) }
+    }
+    a.ui.page = 0
+    for w in [CLAUDE, CODEX] { if fullest(a.uses[w].w) is .Some(f) { done.push("${label(w)}: ${round(100.0 - f.percent)}% left") } }
+    let free = a.free_second()
+    if !free.is_empty() { done.push("second intern: ${base_name(free)}, free with OpenCode") }
+    if a.env.had_key { done.push("An ANTHROPIC_API_KEY is set on this PC. hive leaves it out and uses your plan.") }
+    if a.key.is_empty() && !a.quit { a.ask_key(); let t = a.ui.info.clone(); for l in t { done.push(l.clone()) } } else { done.push("Everything is set up.") }
+    a.ui.info = done
+}

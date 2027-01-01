@@ -9,7 +9,7 @@ Run one careful agent all night, or slide it up to a swarm of 24.
 
 [![build](https://github.com/Brave-Ayaan/hive/actions/workflows/build.yml/badge.svg)](https://github.com/Brave-Ayaan/hive/actions/workflows/build.yml)
 ![written in Blood](https://img.shields.io/badge/written_in-Blood-DF8CA3)
-![memory](https://img.shields.io/badge/memory-4_MB-80808A)
+![memory](https://img.shields.io/badge/memory-5_MB-80808A)
 ![license](https://img.shields.io/badge/license-MIT-80808A)
 
 <img src="docs/demo.gif" width="900" alt="Moving the speed slider to max, typing an idea, and a swarm building it piece by piece">
@@ -29,7 +29,7 @@ hive does the passing around. It isn't an AI itself: it's a small program that h
 - 🌙 **All-night mode**: design, build, review, break, speed up, for hours, without you
 - 📏 **UUC**: how much work Claude and Codex have left, in lines of code instead of percentages you can't compare
 - ⏪ **`/undo`** takes a whole job back
-- 🩸 **One 2 MB program**, written in [Blood](https://github.com/anomalyco/blood). It needs about 4 MB of memory and starts at once
+- 🩸 **One 3 MB program**, written in [Blood](https://github.com/anomalyco/blood). It needs about 5 MB of memory and starts at once
 
 ## Start
 
@@ -57,6 +57,31 @@ Then:
 ```sh
 hive             # say what you want to make
 ```
+
+## Two pages
+
+**`alt+1` hive** is the overview: who's doing what, who said what, how far it is.
+
+**`alt+2` terminals** are the real programs: Claude Code, Codex and two OpenCodes, side by side. When hive has a job it starts it in one of these windows, so you see the prompt go in and everything that happens after. They're not pictures: click in one and type, press Esc to stop him, scroll up, use his own commands.
+
+![The real programs inside hive](docs/terminals.png)
+
+- hive stays behind them. It knows a job is done because the agent writes his answer to a file, and **it never presses a key for you**: when a program asks for your permission, that question waits for you.
+- A window you've typed in during the last minute isn't taken. With more workers than windows, the rest run behind the scenes. So do Codex's reviews, because his read-only mode can't write the answer file.
+- Claude's window needs you to say once that you trust the project folder.
+- `alt+n` next window, `alt+f` one big. `/windows off` keeps all jobs behind the scenes.
+
+Start with **`/setup`**: it installs what's missing with npm, opens the sign-ins and asks for the free NVIDIA key.
+
+### Two interns
+
+OpenCode runs twice: once with Nemotron 3 Ultra through your free NVIDIA key, once with a free model OpenCode brings along, no key needed. Nemotron also turns what you said into a short, clear order, so the expensive models don't read every detour. The lead designer still gets your own words. Free models may learn from what they're sent, so keep private code away from them, or turn the second one off with `"second": "off"`.
+
+Why no Freebuff? Its terms don't allow another program to operate it.
+
+## Dynamic
+
+`/dynamic` picks the number of helpers from what's left of your limits: up to 6 Claudes with plenty left, 2 when it's getting low, none when it's nearly gone. In the last hour or so before the 5 hours start over it speeds up, because what's left then is lost anyway. Nobody is cut off: he finishes his piece, there's just no next one.
 
 ## The slider
 
@@ -147,6 +172,12 @@ The percentages come from Claude Code and Codex themselves and are exact. UUC is
 
 Claude and Codex stop at 90% of their limits by default and come back when they reset.
 
+### When Claude's usage can't be read
+
+hive asks Claude Code itself, then runs `claude -p /usage`, then opens it in a hidden window and reads its `/usage` screen, then looks at what Claude Code last saved, and at last asks you: `/usage claude 40 62` (used in this session, and this week). `hive usage` shows which ways work on your PC.
+
+An `ANTHROPIC_API_KEY` on your PC would make Claude Code use that key instead of your plan. If you're signed in with a plan, hive leaves the key out. `HIVE_USE_API_KEY=1` uses it anyway.
+
 ## Keys
 
 | | |
@@ -200,9 +231,9 @@ blood build -o ../hive.exe    # ../hive on Linux
 
 Blood is brand new and changes with every version until 1.0, so hive is tied to that one. If you'd rather have something older and calmer, the same app in Node is under the tag [`v3.0`](https://github.com/Brave-Ayaan/hive/tree/v3.0).
 
-| | Node (3.0) | Blood (4.0) |
+| | Node (3.0) | Blood |
 |---|---|---|
-| memory with the window open | 60 MB | 4 MB |
+| memory with the window open | 60 MB | 5 MB |
 | time to start | 45 ms | 1 ms |
 | needs installed besides git | Node | nothing |
 
@@ -220,6 +251,9 @@ hive runs on one thread. Whoever has to wait calls `App.tick`, which draws the w
 | `git.blood` | snapshots and copies, in a private git folder |
 | `agent.blood`, `proc.blood` | starting Claude Code, Codex and OpenCode |
 | `gate.blood` | keeps your NVIDIA key away from the intern |
+| `term.blood` | the real programs in their windows |
+| `usage.blood` | reading the limits, and dynamic mode |
+| `setup.blood` | `/setup` |
 | `auto.blood` | full permission |
 | `uuc.blood` | the usage counter |
 | `ui.blood` | the window |

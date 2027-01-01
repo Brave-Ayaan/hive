@@ -41,6 +41,7 @@ fn App.pool(mut a: App, move work: Vec<Piece>, label: str) -> Vec<Piece> needs {
     let waits: u64 = 0
     let calm: u64 = 0
     while !a.stop && !a.quit && bad.is_empty() {
+        a.watch_crew()
         let busy: [u64; 3] = [0, 0, 0]
         for p in a.sw.p { if p.st == .Work { busy[p.who] += 1 } }
         let open: u64 = 0
@@ -98,7 +99,7 @@ fn App.pool(mut a: App, move work: Vec<Piece>, label: str) -> Vec<Piece> needs {
         let k: u64 = 0
         while k < live.len_linear() && bad.is_empty() {
             let acts: Vec<str> = []
-            let over = live[k].run.poll(mut acts)
+            let over = a.poll_run(mut live[k].run, mut acts)
             let at = live[k].at
             let who = a.sw.p[at].who
             let id = a.sw.p[at].id
@@ -116,7 +117,7 @@ fn App.pool(mut a: App, move work: Vec<Piece>, label: str) -> Vec<Piece> needs {
     let halt = a.stop || a.quit || a.s.mode == "paused"
     std.Vec.drain_with(move live) { move w => {
         let Worker { run, at, lent } = move w
-        let _ = run.finish(true, false)
+        let _ = a.finish_run(move run, true)
         if !lent.dir.is_empty() { a.snap().drop(mut lent) }
         let who = a.sw.p[at].who
         a.out(who, "#${a.sw.p[at].id} stopped", .Bad)
@@ -146,7 +147,7 @@ fn App.keep(mut a: App) needs { World } {
     for i in 0..a.sw.p.len() { if a.sw.p[i].task is .Some(t) { if a.sw.p[i].of == 0 && a.sw.p[i].st == .Done && settled(a.sw.p, i) && t < a.n.tasks.len() { a.n.tasks[t].ok = true } } }
     a.save()
 }
-fn App.ready(a: App, i: u64) -> bool {
+fn App.ready(a: App, i: u64) -> bool needs { World } {
     let p = a.sw.p[i]
     for x in p.needs { if x >= 1 && x <= a.sw.p.len() && !settled(a.sw.p, x - 1) { return false } }
     if p.kind == "look" || p.kind == "hunt" || a.lv().share && !p.alone { return true }
@@ -169,7 +170,7 @@ fn App.hire(mut a: App, i: u64, who: u64) -> Worker needs { World } fails { Trou
     let p = a.sw.p[i].clone()
     let look = p.kind == "look" || p.kind == "hunt"
     let lv = a.lv()
-    let lent = if look { Copy {} } else { a.id += 1; a.snap().lend(a.copies(), a.id)? }
+    let lent = if look { Copy {} } else { a.id += 1; a.snap().lend(if who == CLAUDE { a.near() } else { a.copies() }, a.id)? }
     let can = p.kind == "build" && p.depth < lv.split
     let how = ""
     if !look {
@@ -186,13 +187,15 @@ fn App.hire(mut a: App, i: u64, who: u64) -> Worker needs { World } fails { Trou
         .Err(e) => { if !lent.dir.is_empty() { a.snap().drop(mut lent) }; fail Trouble { why: "${label(who)} doesn't start: ${e.why}" } }
     }
 }
+/// Claude's copies are inside the project, because a folder you trust counts for what's in it. hive's own folder is never saved or tested.
+pub fn App.near(a: App) -> str { join(a.dir, "work") }
 pub fn App.copies(a: App) -> str needs { World } { join(join(a.env.tmp, "hive"), "${slug(base_name(a.root))}-${std.sys.Process.pid()}") }
 
 /// A worker is done: merge his piece, split it up, or put it back in the line.
 fn App.finished(mut a: App, move w: Worker) needs { World } fails { Trouble } {
     let Worker { run, at, lent } = move w
     let who = a.sw.p[at].who
-    let r = run.finish(false, !a.env.fake.is_empty())
+    let r = a.finish_run(move run, false)
     let look = a.sw.p[at].kind == "look" || a.sw.p[at].kind == "hunt"
     note(a.env, who, r.cost, 0, look)
     let out = try a.landed(at, who, r, mut lent)

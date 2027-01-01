@@ -11,7 +11,7 @@ pub extern service Kernel {
     priv fn stay_awake(flags: u32) -> u32 = "SetThreadExecutionState"
 }
 
-pub layer World = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Kernel }
+pub layer World = { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, pty.PtySys, Kernel }
 
 /// Free and total memory in bytes. (0, 0) when the PC doesn't say.
 pub fn memory() -> (u64, u64) needs { Kernel, std.sys.Fs } {
