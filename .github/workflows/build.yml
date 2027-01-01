@@ -31,7 +31,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: (gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --generate-notes) && gh release upload "$GITHUB_REF_NAME" hive.exe --clobber
+        run: |
+          # a release that already has its files stays as it is: people may have installed it
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "already released"; exit 0; fi
+          test "$GITHUB_REF_NAME" = "v$(./hive.exe --version | tr -d '\r')"
+          sh scoop.sh hive.exe "${GITHUB_REF_NAME#v}" > hive.json
+          gh release create "$GITHUB_REF_NAME" hive.exe hive.json --verify-tag --title "hive $GITHUB_REF_NAME" --generate-notes
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 40

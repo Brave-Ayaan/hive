@@ -35,11 +35,15 @@ hive does the passing around. It isn't an AI itself: it's a small program that h
 
 You need [git 2.38+](https://git-scm.com), and at least one of [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex) or [OpenCode](https://opencode.ai), signed in.
 
-Get `hive.exe` from [Releases](https://github.com/Brave-Ayaan/hive/releases), or build it yourself (below). Then, in the folder it's in:
+With [Scoop](https://scoop.sh):
 
 ```powershell
-.\hive.exe setup    # puts hive in ~\.local\bin, and /hive into Claude Code
+scoop install https://github.com/Brave-Ayaan/hive/releases/latest/download/hive.json
 ```
+
+To update later, close hive and run `scoop update hive`, or `scoop update *` for everything you have from Scoop.
+
+Without Scoop: get `hive.exe` from [Releases](https://github.com/Brave-Ayaan/hive/releases) and run `.\hive.exe setup` in the folder it's in. That puts it in `~\.local\bin`.
 
 In a new terminal:
 
@@ -219,6 +223,17 @@ Agents run commands in the project folder without asking you. Use hive for proje
 | `nvidia.model` | another free model |
 
 hive also starts fewer workers when memory runs low. An intern takes about 1 GB, a Claude or Codex worker much less.
+
+## Releasing
+
+Change the version in `src/config.blood` and `src/package.blood`, commit, then:
+
+```sh
+git tag v5.1.1
+git push origin main v5.1.1
+```
+
+GitHub builds `hive.exe`, tests it and makes the release with the Scoop file in it.
 
 ## Build it yourself
 

@@ -73,8 +73,42 @@ Don't do the work yourself and don't explain it. You only write the order:
 2. Run: "HIVE" submit .hive/draft.json
 3. If it prints a problem, fix the file and run it again. Otherwise reply with exactly: Sent to the hive.
 "#
+/// When Scoop installed this program: its path that stays the same after an update (apps/hive/current), else "".
+fn by_scoop(me: str) -> str {
+    let w = me.replace("\\", "/").split("/")
+    let n = w.len()
+    if n < 4 || std.text.ascii_lower_str(w[n - 3]) != "hive" || std.text.ascii_lower_str(w[n - 4]) != "apps" { return "" }
+    w[n - 2] = "current"
+    std.text.join(w, "/")
+}
+test "knows when Scoop installed it" {
+    assert by_scoop("C:\\Users\\x\\scoop\\apps\\hive\\5.1.0\\hive.exe") == "C:/Users/x/scoop/apps/hive/current/hive.exe"
+    assert by_scoop("D:/scoop/apps/hive/current/hive.exe") == "D:/scoop/apps/hive/current/hive.exe"
+    assert by_scoop("C:\\Users\\x\\Downloads\\hive.exe") == "" && by_scoop("C:\\Users\\x\\.local\\bin\\hive.exe") == ""
+}
+/// After a Scoop install or update. The copy an earlier `hive setup` made would be found first and never get updated.
+fn setup_scoop(e: Env, me: str) -> u8 needs { World } {
+    let _ = try Cfg.load(e)
+    let skill = join(e.home, ".claude/skills/hive/SKILL.md")
+    let _ = write(skill, SKILL.replace("HIVE", me))
+    let bin = join(join(e.home, ".local"), "bin")
+    let stays = ""
+    for f in ["hive.exe", "hive.exe.old", "hive.cmd"] {
+        let old = join(bin, f)
+        if !exists(old) || f == "hive.cmd" && !read(old).contains("hive.mjs") { continue }
+        remove(old)
+        if exists(old) { stays = old } else { p("removed the older copy $old, Scoop's is used now") }
+    }
+    if !stays.is_empty() { p("Close hive and delete $stays yourself: that older copy would still be started instead of this one."); return 1 }
+    p("hive $VERSION is ready. Later: scoop update hive, or scoop update * for everything.")
+    0
+}
 fn setup(e: Env) -> u8 needs { World } {
     let me = std.sys.Process.self_path() ?? ""
+    let mine = by_scoop(me)
+    if !mine.is_empty() { return setup_scoop(e, mine) }
+    let root = if std.sys.Env.var("SCOOP") is .Some(x) { x } else { join(e.home, "scoop") }
+    if e.win && exists(join(root, "apps/hive/current/hive.exe")) { p("hive is already installed with Scoop. To update it: scoop update hive"); return 1 }
     let bin = join(join(e.home, ".local"), "bin")
     let dest = join(bin, if e.win { "hive.exe" } else { "hive" })
     if lower_path(me) != lower_path(dest) {
