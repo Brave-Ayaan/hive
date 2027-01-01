@@ -38,6 +38,8 @@ pub struct Uuc {
     pub full: [[f64; 2]; 2] = [[3000.0, 24000.0], [2500.0, 12000.0]]
     pub seen: [f64; 2] = [0.0, 0.0]
     pub told: [str; 2] = ["", ""]
+    /// why there is no number
+    pub why: [str; 2] = ["", ""]
 }
 
 fn stamp(s: str) -> u64 { if (try std.time.parse_rfc3339(s)) is .Ok(t) { if t.ns > 0 { (t.ns / 1000000).to_u64() } else { 0 } } else { 0 } }
@@ -214,7 +216,7 @@ pub fn Uuc.refresh(mut u: Uuc, e: Env, c: Cfg, given: [Vec<Window>; 2]) needs { 
     u.known = true
 }
 
-fn mins_name(m: u64) -> str { if m >= 9000 { "weekly limit" } else if m >= 1440 { "${m / 1440}-day limit" } else if m > 0 { "${(m + 30) / 60}-hour limit" } else { "limit" } }
+fn mins_name(m: u64) -> str { if m > 20000 { "monthly limit" } else if m >= 9000 { "weekly limit" } else if m >= 1440 { "${m / 1440}-day limit" } else if m > 0 { "${(m + 30) / 60}-hour limit" } else { "limit" } }
 pub fn round(f: f64) -> u64 { (std.num.max(f, 0.0) + 0.5).to_u64() }
 /// "about 30,000 UUC (70% of the 5-hour limit left, resets in 2h 10m)"
 pub fn Uuc.say(u: Uuc, who: u64, now: u64) -> str {
@@ -240,9 +242,9 @@ pub fn Uuc.table(u: Uuc, c: Cfg) -> Vec<str> {
     for n in 0..3u64 {
         if !c.agent(n).on { continue }
         if n == INTERN { out.push("${fill("Intern", 10)}${fill("∞ UUC", 20)}${fill("free", 34)}${if u.intern > 0 { "has written ${big(u.intern.to_f64())} lines" } else { "" }}"); continue }
-        let .Some(x) = u.left[n] else { out.push("${fill(label(n), 10)}${fill("unknown", 20)}not signed in, or an API key"); continue }
+        let .Some(x) = u.left[n] else { out.push("${fill(label(n), 10)}${fill("unknown", 20)}${if u.why[n].is_empty() { "not signed in, or an API key" } else { u.why[n] }}"); continue }
         let parts: Vec<str> = []
-        for w in x.windows { parts.push("${round(100.0 - w.percent)}% of ${if w.mins >= 9000 { "week" } else { "${(w.mins + 30) / 60}h" }}") }
+        for w in x.windows { parts.push("${round(100.0 - w.percent)}% of ${if w.mins > 20000 { "month" } else if w.mins >= 9000 { "week" } else { "${(w.mins + 30) / 60}h" }}") }
         let amount = if x.left is .Some(l) { "${if x.sure { "" } else { "~" }}${big(l)} UUC" } else { "measuring…" }
         let price_ = if u.seen[n] < 20.0 { "a guess for ${u.plan[n]}, sharpens with use" } else { "${if x.measured { "" } else { "typical " }}${kilo(x.per_line)} per line${if x.sure { "" } else { " · rough" }}" }
         out.push("${fill(label(n), 10)}${fill(amount, 20)}${fill("${std.text.join(parts, " · ")} left", 34)}$price_")
@@ -270,12 +272,35 @@ pub fn usage_in(who: u64, l: str) -> Option<Vec<Window>> {
         return .Some(limits_in(jsub(jsub(r, "response"), "rate_limits")))
     }
     if jnum(v, "id") != 2.0 { return .None }
-    let lim = jsub(jsub(v, "result"), "rateLimits")
-    for k in ["primary", "secondary"] {
-        let w = jsub(lim, k)
-        if w.is_object() { out.push(Window { percent: jnum(w, "usedPercent"), reset: when(w, "resetsAt"), mins: jnum(w, "windowDurationMins").to_u64() }) }
+    let r = jsub(v, "result")
+    out = codex_windows(jsub(r, "rateLimits"))
+    if out.is_empty() { // some accounts have them only by name
+        let all = jsub(r, "rateLimitsByLimitId")
+        out = codex_windows(jsub(all, "codex"))
+        for k in keys_of(all) { if out.is_empty() { out = codex_windows(jsub(all, k)) } }
     }
     .Some(out)
+}
+/// As the program says it, or as it stands in its logs.
+pub fn codex_windows(lim: std.json.Value) -> Vec<Window> {
+    let out: Vec<Window> = []
+    for k in ["primary", "secondary"] {
+        let w = jsub(lim, k)
+        if !w.is_object() { continue }
+        let m = std.num.max(jnum(w, "windowDurationMins"), jnum(w, "window_minutes")).to_u64()
+        let r = when(w, "resetsAt")
+        out.push(Window { percent: std.num.clamp(std.num.max(jnum(w, "usedPercent"), jnum(w, "used_percent")), 0.0, 100.0), reset: if r > 0 { r } else { when(w, "resets_at") }, mins: if m > 0 { m } else if k == "primary" { 300 } else { 10080 } })
+    }
+    out
+}
+/// Why Codex gave no numbers, in words you can do something with.
+pub fn codex_why(msg: str) -> str {
+    let m = std.text.ascii_lower_str(msg)
+    if m.contains("chatgpt authentication required") { return "Codex runs on an API key, not your ChatGPT plan: /login codex" }
+    if m.contains("authentication required") || m.contains("not logged in") { return "not signed in: /login codex" }
+    if has_any(m, ["401", "403", "unauthorized", "refresh token", "token expired"]) { return "the sign-in has expired: /login codex" }
+    if m.contains("method not found") || m.contains("unknown variant") { return "this Codex is too old: npm install -g @openai/codex@latest" }
+    if m.is_empty() { "Codex didn't answer" } else { "Codex says: ${head(line(msg, 200), 90)}" }
 }
 /// Codex models to try, a middle one first: most basic plans don't have, or quickly run out of, the flagship.
 pub fn models_in(l: str) -> Option<Vec<str>> {

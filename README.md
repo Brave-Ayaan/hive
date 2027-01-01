@@ -199,6 +199,8 @@ Or just type `if claude has 98% left`. In a normal terminal: `hive calc claude 9
 
 hive asks Claude Code itself, then runs `claude -p /usage`, then opens it in a hidden window and reads its `/usage` screen, then looks at what Claude Code last saved, and at last asks you: `/usage claude 40 62` (used in this session, and this week). `hive usage` shows which ways work on your PC.
 
+Codex works the same way: hive asks Codex itself, then reads its `/status` screen, then looks at what Codex noted in its last chat, and you can type it too: `/usage codex 20 40`. When there's no number, hive says why. Only a ChatGPT sign-in has limits to show; with an API key there are none (`/login codex` changes that).
+
 An `ANTHROPIC_API_KEY` on your PC would make Claude Code use that key instead of your plan. If you're signed in with a plan, hive leaves the key out. `HIVE_USE_API_KEY=1` uses it anyway.
 
 ## Keys

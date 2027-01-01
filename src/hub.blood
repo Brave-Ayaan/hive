@@ -49,6 +49,10 @@ pub linear struct App {
     asked: bool = false
     told: Vec<Window>
     told_at: u64 = 0
+    told_x: Vec<Window> = Vec.new<Window>()
+    told_x_at: u64 = 0
+    how_x: u64 = 0
+    screen_x_at: u64 = 0
     screen_at: u64 = 0
     /// how many of each dynamic mode last had
     crew_was: [u64; 3] = [9, 9, 9]
@@ -239,24 +243,7 @@ pub fn App.usage(mut a: App, who: u64) needs { World } {
         return
     }
     if who == CLAUDE { a.claude_usage(); return }
-    let .Some(p) = program(a.env, a.cfg, who) else { return }
-    let (args, say) = usage_ask(who)
-    let k = Kid.start(command(a.env, p, args, a.env.tmp), say, 30000, true) catch { std.sys.IoError { .. } => return }
-    let got = false
-    let over = false
-    while !over && !a.stop && !a.quit {
-        let out: Vec<str> = []
-        over = k.poll(mut out)
-        for l in out {
-            if usage_in(who, l) is .Some(w) { a.uses[who].w = w.clone(); a.uses[who].known = !w.is_empty(); got = true }
-            if who == CODEX { let t = jstr(jsub(jsub(parse_json(l) ?? std.json.Value.Null, "result"), "rateLimits"), "planType"); if !t.is_empty() { a.uuc.told[CODEX] = t } }
-            if who == CODEX { if models_in(l) is .Some(m) { a.models = m.clone(); a.models_known = true } }
-        }
-        if got && (who == CLAUDE || a.models_known) { break }
-        a.tick(20)
-    }
-    k.end()
-    a.count()
+    a.codex_usage()
 }
 pub fn App.count(mut a: App) needs { World } { a.uuc.refresh(a.env, a.cfg, [a.uses[0].w.clone(), a.uses[1].w.clone()]); a.ui.dirty = true }
 /// Is this agent under its limit?

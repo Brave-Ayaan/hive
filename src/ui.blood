@@ -710,7 +710,7 @@ pub fn App.loop_(mut a: App) needs { World } {
     a.tick(0)
     if a.env.had_key { a.ui.info = ["An ANTHROPIC_API_KEY is set on this PC. hive leaves it out, so Claude runs on your plan."] }
     if a.has[CODEX] && a.cfg.agent(CODEX).on && a.env.fake.is_empty() { if !a.codex_in() && !a.quit { a.bench[CODEX] = Bench { why: "not signed in" } } }
-    for w in [CLAUDE, CODEX] { if a.usable(w) && !a.quit { a.usage(w) } }
+    for w in [CLAUDE, CODEX] { if a.has[w] && a.cfg.agent(w).on && !a.quit { a.usage(w) } }
     while !a.quit {
         a.stop = false
         if a.ui.todo.is_empty() {
@@ -749,10 +749,12 @@ fn App.act_(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
             a.act[HUB] = "asking how much is left"
             a.way = 0
             a.screen_at = 0
-            for k in [CLAUDE, CODEX] { a.uses[k].at = 0; if a.usable(k) { a.usage(k) } }
+            a.screen_x_at = 0
+            for k in [CLAUDE, CODEX] { a.uses[k].at = 0; if a.has[k] && a.cfg.agent(k).on { a.usage(k) } }
             a.act[HUB] = ""
             let out = a.uuc.table(a.cfg)
             if a.uses[CLAUDE].known { out.push("Claude's number comes from ${WAYS[a.how]}.") }
+            if a.uses[CODEX].known { out.push("Codex's number comes from ${WAYS_X[a.how_x]}.") } else if a.has[CODEX] { out.push("You can also type it yourself: /usage codex 20 40  (used in these 5 hours, and this week)") }
             a.ui.info = out
         }
         "/more" => { a.go_on()? }
