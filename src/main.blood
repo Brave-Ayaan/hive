@@ -7,6 +7,7 @@ const HELP: str = "hive                       open the window here, or pick a pr
 hive new [name]            start a new project
 hive run \"…\" --yes         one job without the window (--night, --speed low|medium|high|ultra|max)
 hive run \"…\" --yes --auto 8   full permission for 8 hours: never asks, waits out limits, keeps improving it
+hive calc claude 98        what a percentage is worth, a quick guess
 hive undo                  put the files back as they were before the last job
 hive usage                 every way hive can read what's left of Claude, and which ones work
 hive uuc                   how much work Claude and Codex have left, in lines of code
@@ -220,6 +221,13 @@ pub fn main() -> u8 {
                 let t = try { a.open(here)?; a.undo()? } catch { Trouble { why } => why }
                 a.end()
                 p(t)
+                0
+            }
+            "calc" => {
+                let a = App.new(move e, move c, Ui.none())
+                a.count()
+                for l in a.uuc.calc(std.text.join(args.slice(1, args.len()), " ")) { p(l) }
+                a.end()
                 0
             }
             "uuc" => {

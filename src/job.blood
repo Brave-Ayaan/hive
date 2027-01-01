@@ -221,7 +221,7 @@ pub fn App.work(mut a: App) needs { World } {
     if a.s.mode == "running" {
         a.s.mode = "paused"
         a.s.note = if !bad.is_empty() { "Something went wrong: $bad" } else { "Paused." }
-        if !bad.is_empty() { let t = a.s.note.clone(); a.say(HUB, t); a.ui.bell = true }
+        if !bad.is_empty() { let t = a.s.note.clone(); a.say(HUB, t); a.tell_you(line(a.s.note, 120)) }
     }
     a.stop = false
     a.save()
@@ -592,5 +592,5 @@ fn App.do_final(mut a: App) needs { World } fails { Halt, Trouble } {
     let t = a.s.note.clone()
     a.n.done.push(t.clone())
     a.say(HUB, t, YOU)
-    a.ui.bell = true
+    a.tell_you(t)
 }

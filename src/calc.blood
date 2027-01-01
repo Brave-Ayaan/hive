@@ -1,0 +1,114 @@
+/// The calculator: turns "Claude has 98% left" into work, at once and without asking or measuring anything.
+/// Nobody publishes how much a limit really is, so the start is a guess: what a full limit of the smallest paid plan is
+/// roughly good for in finished lines of code, times what the bigger plans say they give. As hive sees real use, the
+/// guess slowly gives way to the measured number.
+namespace hive
+
+/// Finished lines of code in one full limit, for the $20 plans.
+const CLAUDE_5H: f64 = 3000.0
+const CLAUDE_WEEK: f64 = 24000.0
+const CODEX_5H: f64 = 2500.0
+const CODEX_WEEK: f64 = 12000.0
+/// a small feature, and a small app, in lines
+const FEATURE: f64 = 150.0
+const SMALL_APP: f64 = 1500.0
+
+/// How many times the $20 plan: for the 5 hours, and for the week.
+fn times(who: u64, plan: str) -> (f64, f64) {
+    if who == CLAUDE { return match plan { "max" => (5.0, 5.0), "ultra" => (20.0, 10.0), _ => (1.0, 1.0) } }
+    match plan { "go" => (0.5, 0.5), "pro" => (10.0, 10.0), _ => (1.0, 1.0) }
+}
+pub fn guess_full(who: u64, plan: str, mins: u64) -> f64 {
+    let (h, w) = times(who, plan)
+    if who == CLAUDE { if mins > 1440 { CLAUDE_WEEK * w } else { CLAUDE_5H * h } } else if mins > 1440 { CODEX_WEEK * w } else { CODEX_5H * h }
+}
+/// The guess, moved towards what was measured. `seen` is how many percent of a limit hive has watched being used.
+pub fn blend(guess: f64, measured: f64, seen: f64) -> f64 {
+    if measured <= 0.0 { return guess }
+    let k = std.num.clamp(seen / 20.0, 0.0, 1.0)
+    std.f64.exp(std.f64.ln(guess) * (1.0 - k) + std.f64.ln(measured) * k)
+}
+/// The plan: what you set, else what's known, else the smallest one.
+pub fn plan_of(e: Env, c: Cfg, who: u64, told: str) -> str needs { std.sys.Fs } {
+    let set = c.agent(who).plan.clone()
+    if !set.is_empty() && set != "auto" { return set }
+    let t = std.text.ascii_lower_str(told)
+    if who == CODEX { return if t.contains("pro") { "pro" } else if t == "go" || t == "free" { "go" } else { "plus" } }
+    let o = jsub(parse_json(read(join(e.home, ".claude.json"))) ?? std.json.Value.Null, "oauthAccount")
+    let all = std.text.ascii_lower_str("$t ${jstr(o, "organizationRateLimitTier")} ${jstr(o, "userRateLimitTier")} ${jstr(o, "organizationType")}")
+    if has_any(all, ["20x", "ultra"]) { "ultra" } else if all.contains("max") { "max" } else { "pro" }
+}
+fn rounded(f: f64) -> str {
+    let n = round(f)
+    let step: u64 = if n >= 10000 { 1000 } else if n >= 1000 { 100 } else if n >= 100 { 10 } else { 1 }
+    big(((n + step / 2) / step * step).to_f64())
+}
+fn in_work(l: f64) -> str {
+    if l < FEATURE * 0.7 { return "a small fix or two" }
+    let f = std.num.max(round(l / FEATURE), 1)
+    let a = round(l / SMALL_APP)
+    "${f} small feature${s_of(f)}${if a > 0 { ", or $a small app${s_of(a)}" } else { "" }}"
+}
+/// "claude 98", "claude 98 codex 40 week", "3000 lines".
+pub fn Uuc.calc(u: Uuc, text: str) -> Vec<str> {
+    let t = std.text.ascii_lower_str(text).replace("%", "% ").replace(",", "")
+    let w = t.split_whitespace()
+    let week = has_any(t, ["week"])
+    let used = t.contains("used")
+    let who: Option<u64> = .None
+    let out: Vec<str> = []
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for x in w {
+        if x.starts_with("claude") { who = .Some(CLAUDE); continue }
+        if x.starts_with("codex") { who = .Some(CODEX); continue }
+        if x.starts_with("intern") || x.starts_with("nemotron") || x.starts_with("opencode") { out.push("The intern is free: no limit to work out."); continue }
+        let v: Option<f64> = try std.num.parse_f64(x.replace("%", ""))
+        let .Some(y) = v else { continue }
+        if who is .Some(k) {
+            if y < 0.0 || y > 100.0 { out.push("$x isn't a percentage."); continue }
+            let p = if used { 100.0 - y } else { y }
+            let a = p / 100.0 * u.full[k][if week { 1 } else { 0 }]
+            let b = p / 100.0 * u.full[k][1]
+            out.push("${label(k)} at ${round(p)}%: about ${rounded(a)} lines ${if week { "this week" } else { "in these 5 hours" }}. That's ${in_work(a)}.${if week { "" } else { " (If it's the weekly limit: about ${rounded(b)}.)" }}")
+            sum += a
+            n += 1
+            who = .None
+        } else if y >= 1.0 {
+            for k in 0..2u64 { out.push("${rounded(y)} lines would take ${label(k)} about ${std.num.max(round(y / u.full[k][0] * 100.0), 1)}% of 5 hours, or ${std.num.max(round(y / u.full[k][1] * 100.0), 1)}% of a week.") }
+        }
+    }
+    if n > 1 { out.push("Together about ${rounded(sum)} lines. That's ${in_work(sum)}.") }
+    if out.is_empty() { return ["Like this: /calc claude 98 · /calc claude 98 codex 40 · /calc claude 60 week · /calc 3000 lines"] }
+    let g: Vec<str> = []
+    for k in 0..2u64 { if u.seen[k] < 20.0 { g.push("${label(k)} ${u.plan[k]}") } }
+    out.push(if g.is_empty() { "Worked out from your own use." } else { "A guess for ${std.text.join(g, " and ")}. It sharpens as you use hive. Wrong plan? /plan claude max" })
+    out
+}
+/// "if claude has 98% left": a sum, not a job.
+pub fn is_calc(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    has_any(t, ["claude", "codex"]) && t.contains("%") && has_any(t, ["left", "used", "how much", "how many"]) && t.len() < 120 && !has_any(t, ["build", "make", "create", "add ", "fix", "write", "app "])
+}
+
+fn sample() -> Uuc { let u = Uuc {}; u.plan = ["pro", "plus"]; u.full = [[3000.0, 24000.0], [2500.0, 12000.0]]; u }
+test "the calculator guesses at once" {
+    let a = sample().calc("if claude has 98% left")
+    assert a[0].starts_with("Claude at 98%: about 2,900 lines in these 5 hours. That's 20 small features, or 2 small apps.")
+    assert a[1].contains("guess for Claude pro and Codex plus")
+    let b = sample().calc("claude 50 codex 40")
+    assert b.len() == 4 && b[2].contains("Together about 2,500 lines")
+    assert sample().calc("3000 lines")[0].contains("100% of 5 hours, or 13% of a week")
+    assert sample().calc("claude 60 used week")[0].contains("about 9,600 lines this week")
+    assert sample().calc("what")[0].starts_with("Like this")
+}
+test "a sum isn't a job" {
+    assert is_calc("if claude has 98% left") && is_calc("how much is claude 40%")
+    assert !is_calc("build a page that shows claude at 98% left") && !is_calc("make it 20% faster")
+}
+test "the guess gives way to what's measured" {
+    assert blend(3000.0, 0.0, 0.0) == 3000.0 && round(blend(3000.0, 6000.0, 50.0)) == 6000
+    let m = blend(3000.0, 6000.0, 10.0)
+    assert m > 4000.0 && m < 4500.0
+    assert guess_full(CLAUDE, "ultra", 10080) == 240000.0 && guess_full(CLAUDE, "max", 300) == 15000.0
+}

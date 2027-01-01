@@ -41,14 +41,28 @@ pub struct Ui {
     /// lines you entered, waiting for the job to be over
     todo: Vec<str>
     pub all_night: bool = false
-    /// 0 is hive, 1 is the windows
+    /// 0 is hive, 1 is the windows, 2 is what changed
     page: u64 = 0
     focus: u64 = 0
     big: bool = false
     opening: bool = false
+    /// one window and the list of agents beside it
+    side: bool = false
+    /// who waits for you, by window
+    needs: [bool; 4] = [false, false, false, false]
+    /// a message for the desktop
+    toast: str = ""
+    /// the chosen line of the command list
+    menu_i: u64 = 0
+    chg: Vec<Chg>
+    chg_i: u64 = 0
+    chg_from: u64 = 0
+    chg_y: u64 = 0
+    chg_at: u64 = 0
+    diff: Vec<str>
     boxes: [Box4; 5]
 }
-pub fn Ui.none() -> Ui { Ui { host: [], scr: [], input: [], past: [], info: [], recents: [], todo: [], boxes: [Box4 {}, Box4 {}, Box4 {}, Box4 {}, Box4 {}] } }
+pub fn Ui.none() -> Ui { Ui { host: [], scr: [], input: [], past: [], info: [], recents: [], todo: [], chg: [], diff: [], boxes: [Box4 {}, Box4 {}, Box4 {}, Box4 {}, Box4 {}] } }
 pub fn Ui.open() -> Ui needs { World } fails { Trouble } {
     let h = terminal.Host.open_options(terminal.HostOptions { mouse: true })
     if !h.is_tty() { let _ = terminal.Host.close(move h); fail Trouble { why: "hive needs a terminal. Without a window: hive run \"…\" --yes" } }
@@ -291,6 +305,7 @@ fn App.welcome(mut a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
 }
 fn say2(q: str, help: str, w: u64) -> Vec<Vec<Seg>> { let o: Vec<Vec<Seg>> = []; for l in wrap(q, w - 2) { o.push([seg(l, c_hi())]) }; o.push([seg(help, c_dim())]); o }
 
+fn App.stages_shown(a: App) -> bool { !a.root.is_empty() && (a.busy() || a.n.stage == "end" && a.s.ended && !a.n.done.is_empty()) }
 fn tab(on: bool, t: str) -> Seg { seg(t, if on { bold(c_hi()) } else { c_low() }) }
 fn App.draw(mut a: App) needs { World } {
     let cols = a.ui.scr[0].cols.to_u64()
@@ -299,19 +314,24 @@ fn App.draw(mut a: App) needs { World } {
     terminal.clear(mut a.ui.scr[0].grid)
     let w = cols - 2
     let y: u64 = 0
-    let top: Vec<Seg> = [seg("⬢ ", c_pink()), tab(a.ui.page == 0, "1 hive"), seg("   ", c_low()), tab(a.ui.page == 1, "2 terminals"), seg("   ${if a.root.is_empty() { "no project yet" } else { a.root.clone() }}", c_dim())]
+    let top: Vec<Seg> = [seg("⬢ ", c_pink()), tab(a.ui.page == 0, "1 hive"), seg("   ", c_low()), tab(a.ui.page == 1, "2 terminals"), seg("   ", c_low()), tab(a.ui.page == 2, "3 changes"), seg("   ", c_low())]
+    for n in 0..3u64 { if a.cfg.agent(n).on && a.has[n] { top.push(a.mark(n)); top.push(seg(" ${label(n)}  ", if a.live(n) { c_text() } else { c_low() })) } }
+    top.push(seg(" ${if a.root.is_empty() { "no project yet" } else { a.root.clone() }}", c_low()))
     let uu: Vec<Seg> = if a.uuc.total is .Some(t) { [seg("  total ", c_dim()), seg(kilo(about(t)), bold(c_hi())), seg(" UUC", c_pink()), seg(" left", c_dim())] } else { [] }
     let uw = wide(uu)
     put_line(mut a.ui.scr[0].grid, 1, 0, if w > uw { w - uw } else { w }, top)
     if w > uw + 10 { put_line(mut a.ui.scr[0].grid, 1 + w - uw, 0, uw, uu) }
     if a.ui.page == 1 { a.draw_terms(cols, rows_); if !a.ui.info.is_empty() { put_line(mut a.ui.scr[0].grid, 1, rows_ - 1, w, [seg(a.ui.info[0], c_pink()), seg(" ".repeat(w), c_low())]) }; return }
     y = 1
-    if !a.root.is_empty() && (a.busy() || a.n.stage == "end" && a.s.ended && !a.n.done.is_empty()) { let s = a.stages(); put_line(mut a.ui.scr[0].grid, 1, 1, w, s); y = 2 }
+    if a.stages_shown() { let s = a.stages(); put_line(mut a.ui.scr[0].grid, 1, 1, w, s); y = 2 }
     let foot: Vec<Vec<Seg>> = []
     let mode = a.s.mode.clone()
+    let menu = a.menu()
     if a.ui.slide.is_some() { foot = a.slider(w) }
+    else if !menu.is_empty() { foot = a.draw_menu(menu, w, std.num.clamp(rows_ / 3, 3, 12)) }
     else if !a.ui.info.is_empty() { for x in a.ui.info { for l in wrap(x, w) { foot.push([seg(l, c_text())]) } } }
     else if a.root.is_empty() { foot = say2("What do you want to make?", "plain words are fine · /help", w) }
+    else if a.ui.page == 2 { foot = [[seg(if a.ui.chg.is_empty() { "alt+1 back to hive" } else { "↑ ↓ line · ← → file · type what should change there and press Enter: it goes to the agents" }, c_dim())]] }
     else if mode == "approve" { foot = say2(a.s.note, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter starts · Esc twice drops it" }, w) }
     else if mode == "paused" { foot = say2(if a.s.note.is_empty() { "Paused." } else { a.s.note.clone() }, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter goes on · Esc twice drops it" }, w) }
     else if mode == "running" { foot.push([seg("${if a.s.quick { "" } else if a.auto_on() { "full permission: it won't ask you anything · " } else { "goes on by itself, you can leave it · " }}/stop pauses · Tab shows one agent big", c_dim())]) }
@@ -326,7 +346,8 @@ fn App.draw(mut a: App) needs { World } {
     while i > 0 && foot.len() > room { i -= 1; if foot[i].is_empty() { let _ = try foot.remove(i) } }
     if foot.len() > room { foot.truncate(std.num.max(std.num.min(foot.len(), all), 1)) }
     let m = if all > foot.len() { all - foot.len() } else { 0 }
-    if a.root.is_empty() && a.ui.zoom.is_none() && a.act[HUB].is_empty() {
+    if a.ui.page == 2 { a.draw_changes(y, w, m) }
+    else if a.root.is_empty() && a.ui.zoom.is_none() && a.act[HUB].is_empty() {
         let l = a.welcome(w, m)
         for k in 0..std.num.min(l.len(), m) { put_line(mut a.ui.scr[0].grid, 1, y + k, w, l[k]) }
     } else if a.ui.zoom is .Some(z) { a.pane(z, 1, y, w, m) }
@@ -362,10 +383,102 @@ fn App.draw(mut a: App) needs { World } {
     terminal.hide_cursor(mut a.ui.scr[0].grid)
 }
 
+/// How an agent is doing, in one sign.
+fn App.mark(a: App, n: u64) -> Seg {
+    let wait = false
+    for s in 0..SLOTS { if agent_in(s) == n && a.ui.needs[s] { wait = true } }
+    if wait { return seg("!", bold(c_pink())) }
+    if a.live(n) { return seg(spin(a.ui.tick), c_pink()) }
+    if !a.bench[n].why.is_empty() { return seg("○", c_low()) }
+    if !a.panes[n].is_empty() { let k = a.panes[n][a.panes[n].len() - 1].kind; if k == .End { return seg("✓", c_dim()) }; if k == .Bad { return seg("×", c_dim()) } }
+    seg("●", c_low())
+}
+/// Bell, window title and, where the terminal can, a message on the desktop.
+pub fn App.tell_you(mut a: App, t: str) { a.ui.bell = true; a.ui.toast = head(t.replace("\u{1b}", "").replace("\u{7}", "").replace("\n", " "), 160) }
+
+// ── the command list: type / or press ctrl+p ──
+struct Cmd { name: str, does: str, more: bool = false }
+fn commands() -> Vec<Cmd> { [
+    Cmd { name: "/auto", does: "full permission: it asks nothing and keeps working" },
+    Cmd { name: "/stop", does: "pause the job" },
+    Cmd { name: "/undo", does: "put the files back as they were before the job" },
+    Cmd { name: "/changes", does: "what the agents changed, line by line" },
+    Cmd { name: "/terminals", does: "the real Claude, Codex and OpenCode windows" },
+    Cmd { name: "/calc", does: "what a percentage is worth: claude 98", more: true },
+    Cmd { name: "/usage", does: "ask how much is left right now" },
+    Cmd { name: "/uuc", does: "how much work everyone has left" },
+    Cmd { name: "/speed", does: "the slider, from one careful agent to a swarm" },
+    Cmd { name: "/dynamic", does: "as many helpers as your usage has room for" },
+    Cmd { name: "/open", does: "a recent project" },
+    Cmd { name: "/new", does: "a new project", more: true },
+    Cmd { name: "/setup", does: "install and sign in what's missing" },
+    Cmd { name: "/login", does: "sign in again: claude or codex", more: true },
+    Cmd { name: "/key", does: "your free NVIDIA key" },
+    Cmd { name: "/plan", does: "your plan, for better guesses: claude max", more: true },
+    Cmd { name: "/agents", does: "who takes part, turn one on or off" },
+    Cmd { name: "/windows", does: "show jobs in the real windows, or hide them" },
+    Cmd { name: "/help", does: "how hive works" },
+    Cmd { name: "/quit", does: "close hive, a job goes on next time" },
+] }
+/// How well it fits what's typed: 0 is best, .None not at all. Letters may be missing, and the description counts too.
+fn fits(c: Cmd, t: str) -> Option<u64> {
+    let q = std.text.ascii_lower_str(t[1..t.len()].clone())
+    let n = c.name[1..c.name.len()].clone()
+    if n.starts_with(q) { return .Some(0) }
+    if n.contains(q) { return .Some(1) }
+    if std.text.ascii_lower_str(c.does).contains(q) { return .Some(2) }
+    let at: u64 = 0
+    let nb = std.bytes.of_str(n)
+    for b in std.bytes.of_str(q) { while at < nb.len() && nb[at] != b { at += 1 }; if at >= nb.len() { return .None }; at += 1 }
+    .Some(3)
+}
+fn App.menu(a: App) -> Vec<u64> {
+    if a.ui.secret || a.ui.input.is_empty() || a.ui.input[0] != "/" || a.ui.slide.is_some() { return [] }
+    menu_for(std.text.join(a.ui.input, ""))
+}
+fn menu_for(t: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.contains(" ") { return out }
+    let all = commands()
+    for k in 0..4u64 { for i in 0..all.len() { if fits(all[i], t) is .Some(f) { if f == k { out.push(i) } } } }
+    out
+}
+fn App.draw_menu(a: App, m: Vec<u64>, w: u64, h: u64) -> Vec<Vec<Seg>> {
+    let all = commands()
+    let out: Vec<Vec<Seg>> = []
+    let at = std.num.min(a.ui.menu_i, m.len() - 1)
+    let from = if at >= h { at + 1 - h } else { 0 }
+    for i in from..std.num.min(m.len(), from + h) { let on = i == at; out.push([seg(if on { "▌ " } else { "  " }, c_pink()), seg(fill(all[m[i]].name, 13), if on { bold(c_hi()) } else { c_text() }), seg(all[m[i]].does, if on { c_text() } else { c_low() })]) }
+    out.push([seg("↑ ↓ choose · Enter runs it · Tab fills it in", c_low())])
+    out
+}
+/// Keys while the list is open. False: the key does what it always does.
+fn App.menu_key(mut a: App, code: u32) -> bool needs { World } {
+    let m = a.menu()
+    if m.is_empty() { return false }
+    let at = std.num.min(a.ui.menu_i, m.len() - 1)
+    if code == terminal.KEY_UP { a.ui.menu_i = if at > 0 { at - 1 } else { m.len() - 1 }; return true }
+    if code == terminal.KEY_DOWN { a.ui.menu_i = (at + 1) % m.len(); return true }
+    if code != terminal.KEY_TAB && code != terminal.KEY_ENTER { a.ui.menu_i = 0; return false }
+    let c = commands()
+    let name = c[m[at]].name.clone()
+    a.ui.menu_i = 0
+    if code == terminal.KEY_TAB || c[m[at]].more && std.text.join(a.ui.input, "") != name { a.ui.fill_in("$name "); return true }
+    a.ui.fill_in(name)
+    false
+}
+test "the command list finds things" {
+    let c = commands()
+    let first = menu_for("/un")
+    assert c[first[0]].name == "/undo" && c[menu_for("/permission")[0]].name == "/auto" && c[menu_for("/trm")[0]].name == "/terminals"
+    assert menu_for("/").len() == c.len() && menu_for("/calc claude").is_empty() && menu_for("/zzzz").is_empty()
+}
+
 // ── the loop ──
 /// Draws when something changed and hands keys over. Waits at most `wait` ms for a key.
 pub fn App.window(mut a: App, wait: u64) needs { World } {
     let now = ms()
+    if a.ui.page == 2 && a.s.mode == "running" && now - a.ui.chg_at > 4000 { a.load_changes() }
     let moving = a.s.mode == "running" || a.ui.slide.is_some() || !a.act[HUB].is_empty()
     if a.ui.dirty && now - a.ui.drawn >= 30 || moving && now - a.ui.drawn >= 90 {
         a.ui.dirty = false
@@ -375,9 +488,11 @@ pub fn App.window(mut a: App, wait: u64) needs { World } {
         a.ui.rev += 1
         let k = a.ui.scr[0].present(a.ui.rev)
         if !a.ui.host[0].show(mut a.ui.scr[0], k) { a.quit = true; return }
-        let t = if a.busy() && a.s.mode == "running" { "hive · ${a.n.stage}" } else { "hive" }
+        let wait = a.ui.needs[0] || a.ui.needs[1] || a.ui.needs[2] || a.ui.needs[3]
+        let t = if wait { "● hive needs you" } else if a.busy() && a.s.mode == "running" { "hive · ${a.n.stage}" } else { "hive" }
         if t != a.ui.title { a.ui.title = t.clone(); let _ = a.ui.host[0].write(std.bytes.of_str("\u{1b}]0;$t\u{7}")) }
         if a.ui.bell { a.ui.bell = false; let _ = a.ui.host[0].write([7]) }
+        if !a.ui.toast.is_empty() { let m = "hive: ${a.ui.toast}"; a.ui.toast = ""; let _ = a.ui.host[0].write(std.bytes.of_str("\u{1b}]9;$m\u{7}")) }
     }
     let b = std.Vec.filled<u8>(8192, 0)
     let due = std.perf.now_ns() + std.num.max(if a.ui.dirty { std.num.min(wait, 30) } else { wait }, 1) * 1000000
@@ -395,8 +510,13 @@ pub fn App.window(mut a: App, wait: u64) needs { World } {
                 a.ui.dirty = true
             }
             .Mouse { kind, button, col, row, mods, .. } => {
-                if row == 0 { if kind == terminal.MOUSE_PRESS { if col >= 3 && col < 11 { a.show_page(0) } else if col >= 11 && col < 26 { a.show_page(1) } } }
+                if row == 0 { if kind == terminal.MOUSE_PRESS { if col >= 3 && col < 11 { a.show_page(0) } else if col >= 11 && col < 26 { a.show_page(1) } else if col >= 26 && col < 38 { a.show_page(2) } } }
                 else if a.ui.page == 1 { a.term_mouse(kind, button, col.to_u64(), row.to_u64(), mods) }
+                else if a.ui.page == 2 {
+                    if kind == terminal.MOUSE_SCROLL_UP { let _ = a.change_key(terminal.KEY_UP); let _ = a.change_key(terminal.KEY_UP); a.ui.dirty = true }
+                    else if kind == terminal.MOUSE_SCROLL_DOWN { let _ = a.change_key(terminal.KEY_DOWN); let _ = a.change_key(terminal.KEY_DOWN); a.ui.dirty = true }
+                    else if kind == terminal.MOUSE_PRESS && col < 30 && a.ui.scr[0].cols > 92 { let top = if a.stages_shown() { 2 } else { 1 }; if row.to_u64() >= top { let i = a.ui.chg_from + row.to_u64() - top; a.pick_change(i); a.ui.dirty = true } }
+                }
                 else if kind == terminal.MOUSE_PRESS && !a.root.is_empty() && a.ui.slide.is_none() {
                     // a click on an agent shows his real window
                     let c = a.ui.scr[0].cols.to_u64()
@@ -419,14 +539,18 @@ fn Ui.fill_in(mut u: Ui, t: str) { u.clear(); u.type_(t) }
 pub fn App.show_page(mut a: App, p: u64) needs { World } {
     a.ui.page = p
     a.ui.dirty = true
+    if p == 2 { a.load_changes() }
     if p == 1 && a.env.fake.is_empty() || p == 1 && a.env.fake == "live" { a.ui.opening = true }
 }
 /// The keys that work on both pages.
 fn App.page_key(mut a: App, code: u32, mods: u8) -> bool needs { World } {
-    if code == terminal.KEY_F1 { a.show_page(1 - a.ui.page); return true }
+    if code == terminal.KEY_F1 { a.show_page(if a.ui.page == 0 { 1 } else { 0 }); return true }
     if mods & terminal.MOD_ALT == 0 || mods & terminal.MOD_CTRL != 0 { return false }
     if code == 49 { a.show_page(0); return true }
     if code == 50 { a.show_page(1); return true }
+    if code == 51 { a.show_page(2); return true }
+    if code == 112 { if a.ui.page == 1 { a.show_page(0) }; if !a.ui.secret { a.ui.info = []; a.ui.menu_i = 0; a.ui.fill_in("/") }; return true }
+    if code == 106 { for s in 0..SLOTS { if a.ui.needs[s] { a.ui.focus = s; a.show_page(1); break } }; return true }
     if a.ui.page != 1 { return false }
     if code == 110 { a.ui.focus = (a.ui.focus + 1) % SLOTS; return true }
     if code == 102 { a.ui.big = !a.ui.big; return true }
@@ -449,6 +573,9 @@ fn App.key_(mut a: App, code: u32, mods: u8) needs { World } {
         else if code == terminal.KEY_ESCAPE || ctrl && code == 115 { a.ui.slide = .None }
         return
     }
+    if ctrl && code == 112 && !a.ui.secret { a.ui.info = []; a.ui.menu_i = 0; a.ui.fill_in("/"); return }
+    if !ctrl && !alt && a.menu_key(code) { return }
+    if a.ui.page == 2 && !ctrl && !alt && a.change_key(code) { return }
     if ctrl && code == 115 { a.ui.slide = .Some(level_index(a.cfg.speed) ?? 0); a.ui.info = []; return }
     if code == terminal.KEY_TAB {
         if shift {
@@ -503,20 +630,30 @@ fn App.enter(mut a: App) needs { World } {
     a.ui.info = []
     if !t.is_empty() { a.ui.past.push(t.clone()) }
     let run = a.s.mode == "running"
+    if a.ui.page == 2 && !t.is_empty() && !t.starts_with("/") && !a.ui.chg.is_empty() { t = a.about_line(t); if run { a.ui.info = ["Sent to the agents."] } else { a.show_page(0) } }
     let w = t.split_whitespace()
     let cmd = if w.is_empty() { "" } else { w[0].clone() }
     match cmd {
         "/help" | "/?" => { a.ui.info = [
             "Say what you want, press Enter. All night builds a whole app by itself; quick does one job. Shift+Tab switches.",
-            "Ctrl+S opens the speed slider: from one careful agent to a swarm.",
+            "Type / or press Ctrl+P for every command. Ctrl+S is the speed slider: from one careful agent to a swarm.",
             "Tab shows one agent big, then the next. Esc goes back. Whatever you type during a job becomes a task.",
             "/auto [hours], or \"you have full permission, don't ask me anything\": it decides everything and keeps working until then. /auto off ends it.",
             "/setup installs and signs in what's missing · /login claude|codex · /dynamic as many helpers as your usage has room for",
-            "alt+2 the real Claude, Codex and OpenCode windows, where you can type too · alt+1 back here · /windows off hides the jobs there",
-            "/usage what's left · /usage claude 40 62 when hive can't read it",
+            "alt+2 the real Claude, Codex and OpenCode windows, where you can type too · alt+3 what changed, where you can comment on a line · alt+1 back here · /windows off hides the jobs there",
+            "/calc claude 98 guesses what a percentage is worth · /usage what's left · /usage claude 40 62 when hive can't read it",
             "/stop pause · Enter go on · /undo the files as they were · /open a recent project · /new [name] another one · /quit",
             "/uuc how much work everyone has left · /speed low … max · /agents claude|codex|opencode on|off · /key your free NVIDIA key"] }
         "/uuc" => { a.ui.info = a.uuc.table(a.cfg) }
+        "/calc" | "/guess" => { a.ui.info = a.uuc.calc(t) }
+        "/changes" | "/diff" => { a.show_page(2) }
+        "/plan" => {
+            let who = if w.len() > 1 { std.text.ascii_lower_str(w[1]) } else { "" }
+            let p = if w.len() > 2 { std.text.ascii_lower_str(w[2]) } else { "" }
+            if who == "claude" && match p { "pro" | "max" | "ultra" | "auto" => true, _ => false } { a.cfg.agents.claude.plan = p; a.cfg.save(a.env); a.count() }
+            else if who == "codex" && match p { "go" | "plus" | "pro" | "auto" => true, _ => false } { a.cfg.agents.codex.plan = p; a.cfg.save(a.env); a.count() }
+            a.ui.info = ["Claude: ${a.uuc.plan[0]} · Codex: ${a.uuc.plan[1]}", "/plan claude pro|max|ultra · /plan codex go|plus|pro. Only for the guesses."]
+        }
         "/usage" => {
             let who: Option<u64> = if w.len() > 2 { match std.text.ascii_lower_str(w[1]) { "claude" => .Some(CLAUDE), "codex" => .Some(CODEX), _ => .None } } else { .None }
             if who is .Some(k) {
@@ -556,6 +693,7 @@ fn App.enter(mut a: App) needs { World } {
         "/stop" => { let was = a.forbid(); if run { a.stop = true; a.ui.info = if was { ["Stopping. Full permission is over too, /auto gives it again."] } else { [] } } else { a.ui.info = ["Nothing is running."] } }
         "/quit" | "/exit" | "/q" => { a.quit = true }
         _ => {
+            if is_calc(t) { a.ui.info = a.uuc.calc(t); return }
             if !cmd.starts_with("/") { if says_auto(t) is .Some((h, job)) { a.allow(h, if job { t.clone() } else { "" }); return } }
             if run {
                 if t.is_empty() { return }

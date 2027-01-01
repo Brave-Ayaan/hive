@@ -1,7 +1,7 @@
 /// Settings (~/.config/hive/config.json) and the fixed facts about the agents.
 namespace hive
 
-pub const VERSION: str = "5.1.0"
+pub const VERSION: str = "5.2.0"
 pub const CLAUDE: u64 = 0
 pub const CODEX: u64 = 1
 pub const INTERN: u64 = 2
@@ -21,6 +21,8 @@ pub struct Agent {
     path: str = ""
     /// OpenCode: the second intern's model. "auto" is a free one OpenCode brings along, "off" is none
     second: str = "auto"
+    /// Claude: pro, max or ultra. Codex: go, plus or pro. "auto" finds out
+    plan: str = "auto"
 }
 @derive(std.Json)
 pub struct Agents {

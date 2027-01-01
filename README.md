@@ -62,18 +62,24 @@ Then:
 hive             # say what you want to make
 ```
 
-## Two pages
+## Three pages
 
 **`alt+1` hive** is the overview: who's doing what, who said what, how far it is.
 
 **`alt+2` terminals** are the real programs: Claude Code, Codex and two OpenCodes, side by side. When hive has a job it starts it in one of these windows, so you see the prompt go in and everything that happens after. They're not pictures: click in one and type, press Esc to stop him, scroll up, use his own commands.
+
+**`alt+3` changes** is every file the agents touched since the job started, line by line. Go to a line, type what should be different there and press Enter: it goes to the agents, together with the file and the line.
+
+`alt+p` (or `/`, or `ctrl+p` on pages 1 and 3) lists every command. Type a few letters and press Enter.
+
+Every agent has a sign on all three pages: a spinner while he works, `✓` done, `!` **needs you**. Then hive rings, changes the window title and, in terminals that can, shows a message on the desktop. `alt+j` jumps to him.
 
 ![The real programs inside hive](docs/terminals.png)
 
 - hive stays behind them. It knows a job is done because the agent writes his answer to a file, and **it never presses a key for you**: when a program asks for your permission, that question waits for you.
 - A window you've typed in during the last minute isn't taken. With more workers than windows, the rest run behind the scenes. So do Codex's reviews, because his read-only mode can't write the answer file.
 - Claude's window needs you to say once that you trust the project folder.
-- `alt+n` next window, `alt+f` one big. `/windows off` keeps all jobs behind the scenes.
+- `alt+n` next window, `alt+f` one big, with a list of all four beside it. `/windows off` keeps all jobs behind the scenes.
 
 Start with **`/setup`**: it installs what's missing with npm, opens the sign-ins and asks for the free NVIDIA key.
 
@@ -172,9 +178,22 @@ Intern    ∞ UUC               free
 Total     20,000 UUC          plus the intern
 ```
 
-The percentages come from Claude Code and Codex themselves and are exact. UUC is an estimate, worked out from the logs both programs already keep on your computer: tokens used ÷ percentage used gives the whole limit, and the lines those tokens wrote give the price of a line. It gets better the more you use them. hive reads the logs locally and keeps only totals.
+The percentages come from Claude Code and Codex themselves and are exact. UUC is an estimate. Nobody publishes how much a limit really is, so it starts as a guess from your plan and is there at once. Then it moves towards your own numbers, from the logs both programs already keep on your computer: tokens used ÷ percentage used gives the whole limit, and the lines those tokens wrote give the price of a line. hive reads the logs locally and keeps only totals.
 
 Claude and Codex stop at 90% of their limits by default and come back when they reset.
+
+### The calculator
+
+Any number, at once, without asking anyone:
+
+```
+/calc claude 98                 about 2,900 lines in these 5 hours, 20 small features or 2 small apps
+/calc claude 98 codex 40        both, and together
+/calc claude 60 week            of the weekly limit
+/calc 3000 lines                how much of each limit that would take
+```
+
+Or just type `if claude has 98% left`. In a normal terminal: `hive calc claude 98`. hive reads your plan from Claude Code and Codex; if it has the wrong one, `/plan claude max` or `/plan codex plus`.
 
 ### When Claude's usage can't be read
 
@@ -188,11 +207,15 @@ An `ANTHROPIC_API_KEY` on your PC would make Claude Code use that key instead of
 |---|---|
 | **Ctrl+S** | the speed slider |
 | **Shift+Tab** | quick or all night |
+| **/** or **Ctrl+P** | every command |
+| **Alt+1 2 3** | overview, real windows, changes |
+| **Alt+J** | to the agent who needs you |
 | **Tab** | one agent big, then the next |
 | `/stop`, Enter | pause, go on |
 | `/auto 8`, `/auto off` | full permission for 8 hours, or the end of it |
 | `/undo` | the files as they were before the job |
 | `/open` | a recent project |
+| `/calc claude 98` | what a percentage is worth |
 | `/uuc` | how much work everyone has left |
 | `/help` | the rest |
 
@@ -270,7 +293,8 @@ hive runs on one thread. Whoever has to wait calls `App.tick`, which draws the w
 | `usage.blood` | reading the limits, and dynamic mode |
 | `setup.blood` | `/setup` |
 | `auto.blood` | full permission |
-| `uuc.blood` | the usage counter |
+| `uuc.blood`, `calc.blood` | the usage counter and the calculator |
+| `changes.blood` | the changes page |
 | `ui.blood` | the window |
 
 ## Tests

@@ -235,8 +235,8 @@ fn App.poll_live(mut a: App, mut r: Run, slot: u64, mut acts: Vec<str>) -> bool 
     if r.stuck > 0 && now - r.stuck > 120000 { r.error = "can't reach its model"; if slot == 3 { a.second_out = now + 1800000 }; return true }
     if now > r.due { r.error = "took too long"; r.late = true; return true }
     // everybody draws something while he works, so a still picture means he's waiting
-    if quiet > 20000 && !r.told && r.data.is_none() { r.told = true; acts.push("waiting in his window (alt+2)"); a.ui.bell = true }
-    if quiet < 5000 { r.told = false }
+    if quiet > 20000 && !r.told && r.data.is_none() { r.told = true; a.ui.needs[slot] = true; acts.push("needs you in his window (alt+j)"); a.tell_you("${label(agent_in(slot))} needs you") }
+    if quiet < 5000 { r.told = false; a.ui.needs[slot] = false }
     if quiet > 90000 && now - a.terms[i].touched > 300000 { r.error = "stopped without an answer"; return true }
     false
 }
@@ -252,6 +252,7 @@ pub fn App.finish_run(mut a: App, move r: Run, stopped: bool) -> Answer needs { 
         return x
     }
     let text = a.screen(s)
+    a.ui.needs[s] = false
     if a.term(s) is .Some(i) {
         if a.terms[i].job == r.id {
             a.terms[i].job = 0
@@ -309,6 +310,7 @@ pub fn App.term_key(mut a: App, code: u32, mods: u8) needs { World } {
 }
 pub fn App.term_paste(mut a: App, t: str) needs { World } { if a.term(a.ui.focus) is .Some(i) { let b = a.terms[i].vt.encode_paste(t); a.send(b) } }
 pub fn App.term_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64, mods: u8) needs { World } {
+    if a.ui.side && col < SIDE { if kind == terminal.MOUSE_PRESS && row >= 2 && (row - 2) / 4 < SLOTS { a.ui.focus = (row - 2) / 4; a.ui.dirty = true }; return }
     for s in 0..SLOTS {
         let b = a.ui.boxes[s]
         if b.w == 0 || col < b.x || row < b.y || col >= b.x + b.w || row >= b.y + b.h { continue }
@@ -329,10 +331,34 @@ fn paint(s: vt.Style) -> terminal.Style {
     if !(s.underline is .None) { at = at | 8 }
     terminal.style_full(terminal.unpack_color(s.fg.raw()), terminal.unpack_color(s.bg.raw()), terminal.Attr { bits: at })
 }
+const SIDE: u64 = 30
+fn slot_name(s: u64) -> str { match s { 0 => "Claude Code", 1 => "Codex", 2 => "Nemotron", _ => "Second intern" } }
+/// A mark for how he's doing: needs you, working, closed, done, or nothing going on.
+pub fn App.badge(a: App, s: u64) -> Seg {
+    if a.ui.needs[s] { return seg("!", bold(c_pink())) }
+    let .Some(i) = a.term(s) else { return seg("○", c_low()) }
+    if a.terms[i].over { return seg("×", c_dim()) }
+    if a.terms[i].job > 0 { return seg(spin(a.ui.tick), c_pink()) }
+    if !a.terms[i].title.is_empty() { seg("✓", c_text()) } else { seg("●", c_low()) }
+}
+fn App.draw_side(mut a: App, h: u64) needs { World } {
+    for s in 0..SLOTS {
+        let y = 2 + s * 4
+        if y + 2 > h { break }
+        let on = a.ui.focus == s
+        let who = agent_in(s)
+        put_line(mut a.ui.scr[0].grid, 0, y, SIDE - 1, [seg(if on { "▌" } else { " " }, c_pink()), a.badge(s), seg(" ${slot_name(s)}", if on { bold(c_hi()) } else { c_text() })])
+        let what = if a.ui.needs[s] { "needs you" } else if a.term(s) is .Some(i) { if a.terms[i].over { "closed" } else if a.terms[i].job > 0 { a.terms[i].title.clone() } else if ms() - a.terms[i].touched < 60000 && a.terms[i].touched > 0 { "you're typing" } else if !a.terms[i].title.is_empty() { "done: ${a.terms[i].title}" } else { "free" } } else { "not open" }
+        put_line(mut a.ui.scr[0].grid, 0, y + 1, SIDE - 2, [seg(if on { "▌" } else { " " }, c_pink()), seg("  $what", if a.ui.needs[s] { c_pink() } else { c_dim() })])
+        put_line(mut a.ui.scr[0].grid, 0, y + 2, SIDE - 2, [seg(if on { "▌" } else { " " }, c_pink()), seg("  ${a.left_of(who)}", c_low())])
+    }
+}
 /// Where each window goes: four when there's room, else only the one you're in.
 fn App.lay(mut a: App, cols: u64, rows: u64) {
     a.ui.boxes = [Box4 {}, Box4 {}, Box4 {}, Box4 {}, Box4 {}]
     let h = rows - 2
+    a.ui.side = a.ui.big && cols >= 100 && h >= 18
+    if a.ui.side { a.ui.boxes[a.ui.focus] = Box4 { x: SIDE, y: 1, w: cols - SIDE, h }; return }
     if a.ui.big || cols < 100 || h < 20 { a.ui.boxes[a.ui.focus] = Box4 { x: 0, y: 1, w: cols, h }; return }
     let l = cols / 2
     let t = h / 2
@@ -346,6 +372,7 @@ fn App.left_of(a: App, who: u64) -> str {
 pub fn App.draw_terms(mut a: App, cols: u64, rows: u64) needs { World } {
     a.lay(cols, rows)
     a.fit_terms()
+    if a.ui.side { a.draw_side(rows - 2) }
     terminal.hide_cursor(mut a.ui.scr[0].grid)
     for s in 0..SLOTS {
         let b = a.ui.boxes[s]
@@ -356,7 +383,7 @@ pub fn App.draw_terms(mut a: App, cols: u64, rows: u64) needs { World } {
         terminal.draw_box(mut a.ui.scr[0].grid, terminal.rect(b.x, b.y, b.w, b.h), .Rounded, edge)
         let at = a.term(s)
         let name = match s { 0 => "Claude Code", 1 => "Codex", 2 => "OpenCode · Nemotron", _ => if a.second.is_empty() { "OpenCode · second intern" } else { "OpenCode · ${base_name(a.second)}" } }
-        let l: Vec<Seg> = [seg(" ", edge), seg(name, if on { bold(c_hi()) } else { c_text() })]
+        let l: Vec<Seg> = [seg(" ", edge), a.badge(s), seg(" ", edge), seg(name, if on { bold(c_hi()) } else { c_text() })]
         if at is .Some(i) { if a.terms[i].job > 0 { l.push(seg(" ◂ hive: ", c_pink())); l.push(seg(a.terms[i].title, c_dim())) } else if ms() - a.terms[i].touched < 60000 && a.terms[i].touched > 0 { l.push(seg(" · you", c_dim())) } }
         l.push(seg(" ", edge))
         let r = a.left_of(who)
@@ -380,7 +407,7 @@ pub fn App.draw_terms(mut a: App, cols: u64, rows: u64) needs { World } {
         if a.terms[i].over { put_line(mut a.ui.scr[0].grid, b.x + 2, b.y + b.h - 1, b.w - 4, [seg(" closed · Enter starts it again ", c_pink())]) }
         else if on { if sn.cursor is .Visible { row, col, .. } { if row < b.h - 2 && col < b.w - 2 { terminal.set_cursor(mut a.ui.scr[0].grid, b.x + 1 + col, b.y + 1 + row, true) } } }
     }
-    let f: Vec<Seg> = [seg("alt+1", c_pink()), seg(" hive   ", c_dim()), seg("click or alt+n", c_pink()), seg(" next window   ", c_dim()), seg("alt+f", c_pink()), seg(" one big   ", c_dim()), seg(if a.s.mode == "running" { "hive is working behind these. Everything else you type goes to the window." } else { "everything else you type goes to the window" }, c_low())]
+    let f: Vec<Seg> = [seg("alt+1", c_pink()), seg(" hive   ", c_dim()), seg("click or alt+n", c_pink()), seg(" next window   ", c_dim()), seg("alt+f", c_pink()), seg(" one big   ", c_dim()), seg("alt+p", c_pink()), seg(" commands   ", c_dim()), seg(if a.s.mode == "running" { "hive is working behind these. Everything else you type goes to the window." } else { "everything else you type goes to the window" }, c_low())]
     put_line(mut a.ui.scr[0].grid, 1, rows - 1, cols - 2, f)
 }
 

@@ -33,6 +33,11 @@ pub struct Uuc {
     pub total: Option<f64> = .None
     pub intern: u64 = 0
     pub known: bool = false
+    /// each agent's plan, how many lines a full limit is good for (5 hours, week), and how much use that is based on
+    pub plan: [str; 2] = ["pro", "plus"]
+    pub full: [[f64; 2]; 2] = [[3000.0, 24000.0], [2500.0, 12000.0]]
+    pub seen: [f64; 2] = [0.0, 0.0]
+    pub told: [str; 2] = ["", ""]
 }
 
 fn stamp(s: str) -> u64 { if (try std.time.parse_rfc3339(s)) is .Ok(t) { if t.ns > 0 { (t.ns / 1000000).to_u64() } else { 0 } } else { 0 } }
@@ -158,6 +163,9 @@ pub fn Uuc.refresh(mut u: Uuc, e: Env, c: Cfg, given: [Vec<Window>; 2]) needs { 
     for x in all { if x.agent == "opencode" { u.intern += x.lines } }
     for who in 0..2u64 {
         u.left[who] = .None
+        u.plan[who] = plan_of(e, c, who, u.told[who])
+        u.full[who] = [guess_full(who, u.plan[who], 300), guess_full(who, u.plan[who], 10080)]
+        u.seen[who] = 0.0
         if !c.agent(who).on || given[who].is_empty() { continue }
         let seen_ids = Set.new<str>() // resumed chats repeat old messages
         let mine: Vec<Ev> = []
@@ -182,16 +190,19 @@ pub fn Uuc.refresh(mut u: Uuc, e: Env, c: Cfg, given: [Vec<Window>; 2]) needs { 
                 }
             }
             let had = mem.seen.filter { y => y.agent == who && y.mins == w.mins }
-            if had.is_empty() { continue }
             had.sort_by { a, b => if a.cap < b.cap { Ordering.Less } else if a.cap > b.cap { Ordering.Greater } else { Ordering.Equal } }
             // use hive can't see (claude.ai, another PC) only ever makes the limit look smaller, so lean to the upper end
             let weight: f64 = 0.0
             for y in had { weight += y.percent }
             let sum: f64 = 0.0
-            let cap = had[had.len() - 1].cap
+            let cap = if had.is_empty() { 0.0 } else { had[had.len() - 1].cap }
             for y in had { sum += y.percent; if sum >= weight * 0.7 { cap = y.cap; break } }
-            let l = std.num.max(100.0 - w.percent, 0.0) / 100.0 * cap * each
-            if weight < 10.0 { sure = false }
+            let guess = guess_full(who, u.plan[who], w.mins)
+            let full = blend(guess, std.num.clamp(cap * each, 0.0, guess * 30.0), if lines >= 200 { weight } else { 0.0 })
+            u.full[who][if w.mins > 1440 { 1 } else { 0 }] = full
+            u.seen[who] = std.num.max(u.seen[who], if lines >= 200 { weight } else { 0.0 })
+            let l = std.num.max(100.0 - w.percent, 0.0) / 100.0 * full
+            if weight < 20.0 { sure = false }
             if best < 0.0 || l < best { best = l; limit = w }
         }
         let left: Option<f64> = if best < 0.0 { .None } else { .Some(best) }
@@ -233,11 +244,11 @@ pub fn Uuc.table(u: Uuc, c: Cfg) -> Vec<str> {
         let parts: Vec<str> = []
         for w in x.windows { parts.push("${round(100.0 - w.percent)}% of ${if w.mins >= 9000 { "week" } else { "${(w.mins + 30) / 60}h" }}") }
         let amount = if x.left is .Some(l) { "${if x.sure { "" } else { "~" }}${big(l)} UUC" } else { "measuring…" }
-        let price_ = if x.left.is_none() { "needs at least 3% used to compare" } else { "${if x.measured { "" } else { "typical " }}${kilo(x.per_line)} per line${if x.sure { "" } else { " · rough" }}" }
+        let price_ = if u.seen[n] < 20.0 { "a guess for ${u.plan[n]}, sharpens with use" } else { "${if x.measured { "" } else { "typical " }}${kilo(x.per_line)} per line${if x.sure { "" } else { " · rough" }}" }
         out.push("${fill(label(n), 10)}${fill(amount, 20)}${fill("${std.text.join(parts, " · ")} left", 34)}$price_")
     }
     if u.total is .Some(t) { out.push("${fill("Total", 10)}${fill("${big(t)} UUC", 20)}plus the intern") }
-    out.push("1 UUC = one finished line of code. The percentages are exact; UUC is worked out from your own logs and gets better with use.")
+    out.push("1 UUC = one finished line of code. The percentages are exact; UUC starts as a guess from your plan and gets better with use. /calc claude 98 works out any number.")
     out
 }
 

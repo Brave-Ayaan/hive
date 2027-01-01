@@ -249,6 +249,7 @@ pub fn App.usage(mut a: App, who: u64) needs { World } {
         over = k.poll(mut out)
         for l in out {
             if usage_in(who, l) is .Some(w) { a.uses[who].w = w.clone(); a.uses[who].known = !w.is_empty(); got = true }
+            if who == CODEX { let t = jstr(jsub(jsub(parse_json(l) ?? std.json.Value.Null, "result"), "rateLimits"), "planType"); if !t.is_empty() { a.uuc.told[CODEX] = t } }
             if who == CODEX { if models_in(l) is .Some(m) { a.models = m.clone(); a.models_known = true } }
         }
         if got && (who == CLAUDE || a.models_known) { break }

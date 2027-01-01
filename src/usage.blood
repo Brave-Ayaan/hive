@@ -55,7 +55,7 @@ fn App.claude_way(mut a: App, way: u64, p: Prog) -> Vec<Window> needs { World } 
     match way {
         0 => {
             let (args, say) = usage_ask(CLAUDE)
-            for l in a.short(p, args, say, 40000, true).out.lines() { if usage_in(CLAUDE, l) is .Some(w) { return w.clone() } }
+            for l in a.short(p, args, say, 40000, true).out.lines() { if l.contains("subscription_type") { let t = jstr(jsub(jsub(parse_json(l) ?? std.json.Value.Null, "response"), "response"), "subscription_type"); if !t.is_empty() { a.uuc.told[CLAUDE] = t } }; if usage_in(CLAUDE, l) is .Some(w) { return w.clone() } }
             []
         }
         1 => usage_text(clean(a.short(p, ["-p", "/usage", "--setting-sources", "", "--strict-mcp-config", "--no-chrome"], "", 40000, true).out))
