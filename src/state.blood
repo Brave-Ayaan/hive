@@ -39,6 +39,15 @@ pub struct Night {
     brief: str = ""
     /// full permission: extra rounds so far, and the tasks built in the ones before
     turn: u64 = 0, built: u64 = 0
+    // the relay: who's next and what he was told, how far it is, who has had a turn
+    to: str = "", order: str = ""
+    marks: Vec<Mark> = Vec.new<Mark>()
+    turns: Vec<Turn> = Vec.new<Turn>()
+    added: Vec<str> = Vec.new<str>()
+    /// how the check went, who didn't manage this turn, turns without a change, "done" that wasn't, rounds with full permission
+    seen: str = "", missed: Vec<str> = Vec.new<str>(), idle: u64 = 0, bounced: u64 = 0, more: u64 = 0
+    /// this turn runs without a window
+    hidden: bool = false
 }
 @derive(std.Json)
 pub struct State {

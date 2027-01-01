@@ -5,7 +5,7 @@ namespace hive
 
 const HELP: str = "hive                       open the window here, or pick a project
 hive new [name]            start a new project
-hive run \"…\" --yes         one job without the window (--night, --speed low|medium|high|ultra|max)
+hive run \"…\" --yes         one job without the window (--quick, --night, --speed low|medium|high|ultra|max)
 hive run \"…\" --yes --auto 8   full permission for 8 hours: never asks, waits out limits, keeps improving it
 hive calc claude 98        what a percentage is worth, a quick guess
 hive undo                  put the files back as they were before the last job
@@ -205,8 +205,9 @@ pub fn main() -> u8 {
                             if auto > 0.0 { i += 1 } else { auto = c.night.hours }
                             auto = std.num.clamp(auto, 0.01, 72.0)
                         }
-                        "--night" => { c.mode = "night" }
-                        "--speed" => { i += 1; if i >= args.len() || level_index(args[i]).is_none() { p("speeds: low, medium, high, ultra, max"); return 2 }; c.speed = args[i].clone() }
+                        "--night" => { c.mode = "night"; c.flow = "classic" }
+                        "--quick" => { c.flow = "classic" }
+                        "--speed" => { i += 1; if i >= args.len() || level_index(args[i]).is_none() { p("speeds: low, medium, high, ultra, max"); return 2 }; c.speed = args[i].clone(); c.flow = "classic" }
                         _ => { words.push(args[i].clone()) }
                     }
                     i += 1

@@ -62,6 +62,22 @@ Then:
 hive             # say what you want to make
 ```
 
+## The relay
+
+What you type goes to Claude. He's the boss.
+
+1. hive looks at how much everyone has left, and writes **`.hive/prompt.md`**: who Claude is, his team, what each one is good at and has left, and your exact words in quotation marks. Fresh with every job. Then Claude gets one line: *read it and do what it says*.
+2. Claude makes the whole plan (`.hive/roadmap.md`) and decides **who builds first**. Simple app: an intern, right away. Hard one: Claude lays down the structure and the others fill it in.
+3. When he's finished, he writes **`.hive/instructions.json`** as the very last thing: who's next and what to tell him. hive sees the file and starts the next one. You press nothing.
+4. That one works, ticks off the benchmarks, and writes the instructions for the one after him. One at a time, always from what's really there.
+5. It ends with Claude. He reviews it, sends it back if it isn't good enough, and only he can say done. hive runs the tests after every turn, and "done" with failing tests goes back to him.
+
+![Claude, Codex, Nemotron and Claude again](docs/relay.png)
+
+If someone is at his limit, the next best takes his turn. Whatever you type meanwhile goes into the next prompt. Everything everybody was told stays in `.hive/prompts`. In a new folder Claude Code asks once if you trust it: `alt+j`, `↓` to Yes, Enter.
+
+`Shift+Tab` switches to the other two ways of working: **quick** (one job, as fast as the slider says) and **all night**.
+
 ## Three pages
 
 **`alt+1` hive** is the overview: who's doing what, who said what, how far it is.
@@ -207,8 +223,8 @@ An `ANTHROPIC_API_KEY` on your PC would make Claude Code use that key instead of
 
 | | |
 |---|---|
-| **Ctrl+S** | the speed slider |
-| **Shift+Tab** | quick or all night |
+| **Ctrl+S** | the speed slider, for quick and all night |
+| **Shift+Tab** | relay, quick or all night |
 | **/** or **Ctrl+P** | every command |
 | **Alt+1 2 3** | overview, real windows, changes |
 | **Alt+J** | to the agent who needs you |
@@ -286,7 +302,8 @@ hive runs on one thread. Whoever has to wait calls `App.tick`, which draws the w
 | | |
 |---|---|
 | `hub.blood` | the app itself: waiting, asking, checking |
-| `job.blood` | the stages of a job |
+| `relay.blood` | the relay, and what everyone is told |
+| `job.blood` | the stages of a quick job and of a night |
 | `swarm.blood` | many workers at once, merging, finding the bad piece |
 | `git.blood` | snapshots and copies, in a private git folder |
 | `agent.blood`, `proc.blood` | starting Claude Code, Codex and OpenCode |

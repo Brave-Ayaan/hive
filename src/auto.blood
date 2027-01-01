@@ -72,6 +72,8 @@ pub fn App.go_on(mut a: App) needs { World } fails { Trouble } {
     a.s.undone_from = ""
     a.s.ended = false
     a.n.stage = "final"
+    a.n.turns = []
+    a.n.marks = []
     a.n.looked = true
     a.n.short = false
     a.n.used = 0

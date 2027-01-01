@@ -270,17 +270,17 @@ pub struct Ask { title: str, body: str, schema: str, look: bool = false, big: bo
 fn App.launch(mut a: App, who: u64, job: Job) -> Run needs { World } fails { Trouble } {
     a.id += 1
     if a.stage_for(who, job) is .Some(s) {
-        let limit = (a.cfg.timeoutMin * 60000.0).to_u64()
+        let limit = if job.limit > 0 { job.limit } else { (a.cfg.timeoutMin * 60000.0).to_u64() }
         if a.launch_live(s, who, job, limit) {
             let i = a.term(s) ?? 0
-            return Run { kid: Vec.new_linear<Kid>(), slot: .Some(s), id: a.id, title: a.terms[i].title.clone(), answer: join(join(join(job.dir, ".hive"), "answers"), "${a.id}.json"), due: ms() + limit, who, model: job.model.clone(), last: "", schema_file: "", log: job.log.clone(), lines: [] }
+            return Run { kid: Vec.new_linear<Kid>(), slot: .Some(s), id: a.id, title: a.terms[i].title.clone(), relay: !job.say.is_empty(), answer: if job.answer.is_empty() { join(join(join(job.dir, ".hive"), "answers"), "${a.id}.json") } else { join(job.dir, job.answer) }, due: ms() + limit, who, model: job.model.clone(), last: "", schema_file: "", log: job.log.clone(), lines: [] }
         }
     }
     let port: u64 = 0
     let second = ""
     if who == INTERN && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() {
         let free = a.free_second()
-        if !free.is_empty() && (a.key.is_empty() || a.id % 2 == 0 && ms() > a.second_out) { second = free }
+        if !free.is_empty() && (a.key.is_empty() || (if job.seat is .Some(s) { s == 3 } else { a.id % 2 == 0 }) && ms() > a.second_out) { second = free }
     }
     if who == INTERN && second.is_empty() && a.cfg.agents.opencode.model.is_empty() && !a.key.is_empty() && a.env.fake.is_empty() {
         if !a.gate.open() { fail Trouble { why: "can't open a local port" } }
@@ -408,5 +408,6 @@ pub fn App.memory(a: App) -> str needs { World } {
     std.text.join(p, "\n\n")
 }
 pub fn App.handoff(mut a: App) needs { World } {
+    if a.in_relay() { return } // the relay has its own files, in .hive
     let _ = write(join(a.root, "HANDOFF.md"), "${a.memory()}\n\nStage: ${if a.n.stage == "end" { "finished" } else { a.n.stage.clone() }}\n")
 }

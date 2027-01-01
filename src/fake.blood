@@ -18,6 +18,7 @@ pub fn fake_check() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 pub fn fake_bench() -> u8 needs { std.sys.Fs, std.sys.Clock } { std.time.sleep(std.time.millis(num_after(read("src/slow.js"), "slow=").to_i64())); 0 }
 
+fn hand(q: str, next: str, say: str, did: str, ok: bool) -> str { "{\"summary\":\"$did\",\"benchmarks\":[{\"what\":\"it adds\",\"done\":true},{\"what\":\"it is good\",\"done\":$ok}],\"check\":\"\\\"$q\\\" __check\",\"run\":\"node app.js\",\"next\":\"$next\",\"prompt\":\"$say\"}" }
 pub fn fake_agent(name: str, args: Vec<str>, me: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new())
     let job = ""
@@ -29,8 +30,16 @@ pub fn fake_agent(name: str, args: Vec<str>, me: str) -> u8 needs { std.sys.Fs, 
     append(join(join(root, ".hive"), "jobs.txt"), "$name|$job|${if at_root { "root" } else { "copy" }}\n")
     let night = (std.sys.Env.var("HIVE_FAKE") ?? "") == "night"
     let k = num_after(job, "piece ")
+    let relay = input.contains("instructions.json")
+    if relay { append(join(join(root, ".hive"), "relay.txt"), "$name|${if input.contains("Your turn: the plan") { "plan" } else if input.contains("like the boss") { "x" } else if input.contains("# prompt.md") { "review" } else { "work" }}|${input.contains("\"an app that \"adds\"\"")}|${input.contains("Left: ")}|${input.contains("# THE PLAN") || exists(".hive/roadmap.md")}|${input.contains("FAILS")}\n") }
     let look = job.starts_with("look") || job.starts_with("hunt")
-    let d = if job.contains("quick change") {
+    let d = if relay {
+        let q = me.replace("\\", "\\\\")
+        if input.contains("Your turn: the plan") { put(".hive/roadmap.md", "# THE PLAN\n"); put("src/core.js", "// core\n"); hand(q, "codex", "write src/b.js", "the structure stands", false) }
+        else if name == "codex" { put("src/b.js", "// b\n"); hand(q, "nemotron", "write src/c.js and src/d.js", "wrote b", false) }
+        else if name == "opencode" { put("src/c.js", "BAD\n"); hand(q, "done", "", "wrote c", false) }
+        else { if input.contains("FAILS") && exists("src/seen.js") { put("src/c.js", "// c\n") }; put("src/seen.js", "//\n"); hand(q, "done", "", "An app that adds.", true) }
+    } else if job.contains("quick change") {
         if input.contains("huge") { done("", "too_big") } else { put("src/blue.js", "blue\n"); done("the button is blue") }
     } else if k == 9 && !look && !at_root && !input.contains("Somebody said") { done("wrote it") // it didn't
     } else if job.contains("still missing") {

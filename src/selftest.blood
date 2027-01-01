@@ -68,6 +68,27 @@ pub fn selftest() -> u8 needs { World } {
         if s.bad > 0 { tell(a) }
         a.end()
 
+        say_("\nThe relay, one after the other…\n")
+        let d3 = join(base, "relay")
+        let c = job_in(e, "relay", "low", d3)?
+        let r3: Option<()> = try c.begin_relay("an app that \"adds\"")
+        c.queue.push("and make it pink")
+        c.work()
+        let root3 = c.root.clone()
+        let t3 = read(join(root3, ".hive/relay.txt"))
+        let who: Vec<str> = []
+        for l in t3.lines() { let w = l.split("|"); who.push("${w[0]} ${w[1]}") }
+        s.ok(r3.is_some() && c.n.stage == "end" && c.s.result == "ok" && std.text.join(who, ", ") == "claude plan, codex work, opencode work, claude review, claude review", "Claude plans, each one hands over to the next, Claude reviews (${c.n.turns.len()} turns)")
+        let p3 = read(join(root3, ".hive/prompt.md"))
+        s.ok(p3.contains("\"an app that \"adds\"\"") && p3.contains("You are Claude") && p3.contains("88% of the 5 hours") && p3.contains("\"and make it pink\""), "prompt.md has your exact words and what everyone has left, and is for Claude only")
+        let p4 = read(join(root3, ".hive/prompts/2-codex.md"))
+        s.ok(p4.contains("write src/b.js") && !p4.contains("src/d.js") && read(join(root3, ".hive/prompts/3-nemotron.md")).contains("write src/c.js and src/d.js"), "each one only gets what the one before him wrote for him")
+        s.ok(heard(c, "not done yet: the check fails") && read(join(root3, "src/c.js")) == "// c\n" && !exists(join(root3, ".hive/instructions.json")), "done only counts when the check passes")
+        let u3 = try c.undo()
+        s.ok(u3.is_ok() && !exists(join(root3, "src/core.js")) && read(join(root3, "mine.txt")) == "yours\r\n", "undo takes all of it back")
+        if s.bad > 0 { tell(c); say_(t3) }
+        c.end()
+
         say_("\nA whole pretend night…\n")
         let d2 = join(base, "night")
         let b = job_in(e, "night", "low", d2)?
@@ -79,7 +100,7 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(exists(join(root2, "HANDOFF.md")) && exists(join(root2, "PROMPT.md")), "HANDOFF.md and PROMPT.md appear")
         s.ok(jobs2.contains("claude|design the app") && jobs2.contains("codex|improve the design") && !jobs2.contains("claude|task") && jobs2.contains("opencode|task 2 of 3"), "the seniors design, only the intern builds")
         s.ok(jobs2.contains("codex|code review, round 1") && jobs2.contains("claude|code review, round 2") && jobs2.contains("opencode|fix 1 bug"), "the seniors take turns reviewing, the intern fixes")
-        s.ok(jobs2.count("|the 10x fix") == 2 && read(join(root2, "src/tenx.js")) == "// 10x\n", "each senior hears about the 10x fix once, and a bad one is taken back")
+        s.ok(jobs2.count("|the 10x fix") == 2 && read(join(root2, "src/tenx.js")).starts_with("// 10x\n") && !read(join(root2, "src/tenx.js")).contains("BAD"), "each senior hears about the 10x fix once, and a bad one is taken back")
         s.ok(jobs2.contains("claude|are these 2 bugs real") && b.n.pass == 2, "a senior throws out bugs the intern made up")
         s.ok(read(join(root2, "src/slow.js")) == "slow=30\n" && !read(join(root2, "src/p1.js")).contains("pointless") && b.n.base < b.n.first, "only changes that are measurably faster stay")
         s.ok((b.uuc.total ?? 0.0) > 0.0 && b.memory().contains("unlimited"), "UUC counts the work left and tells every agent")
@@ -88,7 +109,7 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(more_.is_ok() && b.n.stage == "end" && b.n.turn == 1 && exists(join(root2, "src/extra.js")) && heard(b, "nothing left that's worth doing"), "with full permission it finds more to do by itself, and stops when there's nothing left")
         let u2 = try b.undo()
         s.ok(u2.is_ok() && !exists(join(root2, "src/extra.js")) && exists(join(root2, "src/tenx.js")), "undo takes back only what it did on its own")
-        if s.bad > 0 { tell(b) }
+        if s.bad > 0 { tell(b); say_("    10x: ${jobs2.count("|the 10x fix")} asked, ${line(read(join(root2, "src/tenx.js")), 100)}") }
         b.end()
     } catch { Trouble { why } => { s.ok(false, why) } }
     let _ = try std.sys.Fs.remove_tree(base)

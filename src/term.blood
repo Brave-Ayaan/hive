@@ -165,11 +165,12 @@ pub fn App.terms_open(mut a: App) needs { World } {
 /// is busy, you've just typed in it, or Claude would first have to ask whether you trust the folder.
 fn App.stage_for(mut a: App, who: u64, job: Job) -> Option<u64> needs { World } {
     if !a.cfg.windows || !a.ui.on() || !a.env.fake.is_empty() && a.env.fake != "live" { return .None }
+    if job.hidden { return .None }
     if who == CODEX && job.look { return .None } // his read-only mode can't write the answer down
-    if who == CLAUDE && !trusted(a.env, job.dir) { return .None }
-    let order: Vec<u64> = if who != INTERN { [who] } else if a.id % 2 == 0 { [2, 3] } else { [3, 2] }
+    if who == CLAUDE && job.say.is_empty() && !trusted(a.env, job.dir) { return .None } // in the relay you're asked once
+    let order: Vec<u64> = if job.seat is .Some(s) { [s] } else if who != INTERN { [who] } else if a.id % 2 == 0 { [2, 3] } else { [3, 2] }
     for s in order {
-        if a.term(s) is .Some(i) { if !a.terms[i].over && (a.terms[i].job > 0 || ms() - a.terms[i].touched < 60000) { continue } }
+        if a.term(s) is .Some(i) { if !a.terms[i].over && (a.terms[i].job > 0 || ms() - a.terms[i].touched < (if job.say.is_empty() { 60000 } else { 10000 })) { continue } }
         if who == INTERN { if s == 3 && ms() < a.second_out { continue }; if a.intern_model(s).is_none() { continue } }
         return .Some(s)
     }
@@ -188,9 +189,9 @@ fn App.launch_live(mut a: App, slot: u64, who: u64, job: Job, limit: u64) -> boo
     let answer = join(join(join(job.dir, ".hive"), "answers"), "$id.json")
     remove(answer)
     let more = if job.look { "You only read: change no file except the answer." } else { "" }
-    if !write(order, "${job.prompt}\n\n---\nYour answer: when everything is done, write the file .hive/answers/$id.json. It holds only one JSON object that matches this schema, nothing else. $more\n${job.schema}\n") { return false }
+    if job.say.is_empty() && !write(order, "${job.prompt}\n\n---\nYour answer: when everything is done, write the file .hive/answers/$id.json. It holds only one JSON object that matches this schema, nothing else. $more\n${job.schema}\n") { return false }
     let _ = try std.sys.Fs.make_dir_all(join(join(job.dir, ".hive"), "answers"))
-    let say = first_words(job, id)
+    let say = if job.say.is_empty() { first_words(job, id) } else { job.say.clone() }
     let c = a.cfg.agent(who).clone()
     let model = if job.model.is_empty() { c.model.clone() } else { job.model.clone() }
     let effort = if job.effort.is_empty() { c.effort.clone() } else { job.effort.clone() }
@@ -210,7 +211,7 @@ fn App.launch_live(mut a: App, slot: u64, who: u64, job: Job, limit: u64) -> boo
         args = [job.dir.clone(), "-m", m, "--prompt", say]
         extra = ["OPENCODE_CONFIG_CONTENT=${intern_config(job.look, port, a.gate.pass, free_model(a.cfg), true)}"]
     }
-    let title = if (try job.prompt.rfind("\n---\n# ")) is .Ok(i) { line(job.prompt[i + 7..job.prompt.len()].clone().split("\n")[0], 90) } else { "a job" }
+    let title = if !job.title.is_empty() { job.title.clone() } else if (try job.prompt.rfind("\n---\n# ")) is .Ok(i) { line(job.prompt[i + 7..job.prompt.len()].clone().split("\n")[0], 90) } else { "a job" }
     a.term_open(slot, p, args, job.dir, extra, title, id) catch { Trouble { .. } => return false }
     true
 }
@@ -227,7 +228,8 @@ fn App.poll_live(mut a: App, mut r: Run, slot: u64, mut acts: Vec<str>) -> bool 
         if r.data.is_none() { if parse_json(read(r.answer)) is .Some(v) { if v.is_object() { r.data = .Some(v.clone()); r.got = now; acts.push("has answered") } } }
     }
     if r.data.is_some() && (quiet > 1500 || now - r.got > 15000) { return true }
-    if a.terms[i].over { r.error = "ended without an answer"; return true }
+    if a.terms[i].over { r.error = if r.asks { NO_TRUST.clone() } else { "ended without an answer" }; return true }
+    if r.relay && now > r.peeked + 1000 { r.asks = has_any(std.text.ascii_lower_str(a.screen(slot)), TRUSTING) }
     if now > r.peeked + 3000 { // a program that only keeps trying to reach its model isn't working
         r.peeked = now
         if std.text.ascii_lower_str(a.screen(slot)).contains("retrying in") { if r.stuck == 0 { r.stuck = now } } else { r.stuck = 0 }
@@ -237,6 +239,15 @@ fn App.poll_live(mut a: App, mut r: Run, slot: u64, mut acts: Vec<str>) -> bool 
     // everybody draws something while he works, so a still picture means he's waiting
     if quiet > 20000 && !r.told && r.data.is_none() { r.told = true; a.ui.needs[slot] = true; acts.push("needs you in his window (alt+j)"); a.tell_you("${label(agent_in(slot))} needs you") }
     if quiet < 5000 { r.told = false; a.ui.needs[slot] = false }
+    if r.relay && quiet > 5000 && r.data.is_none() {
+        let t = std.text.ascii_lower_str(a.screen(slot))
+        if has_any(t, TRUSTING) {
+            if !r.told { r.told = true; a.ui.needs[slot] = true; acts.push("asks if you trust this folder: alt+j, ↓ to Yes, Enter"); a.tell_you("${label(agent_in(slot))} asks if you trust this folder: alt+j, choose Yes with ↓, then Enter") }
+            if quiet > 120000 { r.error = TRUST.clone(); return true }
+            return false
+        }
+        if has_any(t, ["do you want to", "(y/n)", "esc to cancel", "allow once"]) && quiet < 900000 { return false } // a question only you can answer
+    }
     if quiet > 90000 && now - a.terms[i].touched > 300000 { r.error = "stopped without an answer"; return true }
     false
 }
@@ -331,6 +342,7 @@ fn paint(s: vt.Style) -> terminal.Style {
     if !(s.underline is .None) { at = at | 8 }
     terminal.style_full(terminal.unpack_color(s.fg.raw()), terminal.unpack_color(s.bg.raw()), terminal.Attr { bits: at })
 }
+const TRUSTING: [str; 3] = ["trust this folder", "do you trust", "trust the files"]
 const SIDE: u64 = 30
 fn slot_name(s: u64) -> str { match s { 0 => "Claude Code", 1 => "Codex", 2 => "Nemotron", _ => "Second intern" } }
 /// A mark for how he's doing: needs you, working, closed, done, or nothing going on.

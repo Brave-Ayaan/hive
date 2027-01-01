@@ -1,0 +1,377 @@
+/// The relay: how a job normally runs. Claude is the boss. He reads .hive/prompt.md (your exact words, the team, what
+/// everybody has left right now), makes the plan, does his own part if he wants to go first, and as the very last thing
+/// writes .hive/instructions.json: who's next, and what to tell him. The moment that file is there, hive carries it out.
+/// Everybody does the same for the next one, one at a time, until it's back with Claude, who reviews it and says done.
+namespace hive
+
+@derive(std.Json) pub struct Mark { what: str = "", done: bool = false }
+@derive(std.Json) pub struct Turn { who: str = "", did: str = "", files: u64 = 0, took: u64 = 0 }
+
+pub const SEATS: [str; 4] = ["claude", "codex", "nemotron", "intern2"]
+const MOST_TURNS: u64 = 40
+pub const S_NEXT: str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string"},"benchmarks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"what":{"type":"string"},"done":{"type":"boolean"}},"required":["what","done"]}},"check":{"type":"string"},"run":{"type":"string"},"next":{"type":"string","enum":["claude","codex","nemotron","intern2","done"]},"prompt":{"type":"string"}},"required":["summary","benchmarks","check","run","next","prompt"]}"#
+
+pub fn seat_label(s: u64) -> str { match s { 0 => "Claude", 1 => "Codex", 2 => "Nemotron", _ => "Intern 2" } }
+fn who_in(s: u64) -> u64 { if s < 2 { s } else { INTERN } }
+/// Who an agent means. 9 is "done", .None nobody.
+fn seat_named(t: str) -> Option<u64> {
+    let n = std.text.ascii_lower_str(t).trim()
+    if n == "done" || n == "finished" || n == "nobody" || n == "none" { return .Some(9) }
+    if n.contains("claude") { return .Some(0) }
+    if n.contains("codex") { return .Some(1) }
+    if n.contains("2") || n.contains("second") || n.contains("opencode") { return .Some(3) }
+    if n.contains("nemotron") || n.contains("intern") { return .Some(2) }
+    .None
+}
+/// Who steps in when someone is out.
+fn instead(s: u64) -> Vec<u64> { match s { 0 => [0, 1, 2, 3], 1 => [1, 0, 2, 3], 2 => [2, 3, 1, 0], _ => [3, 2, 1, 0] } }
+
+fn App.seat_free(mut a: App, s: u64) -> bool needs { World } {
+    let w = who_in(s)
+    if !a.usable(w) { return false }
+    if s < 2 { return a.room(w) }
+    if !a.env.fake.is_empty() && a.env.fake != "live" { return true }
+    let own = !a.cfg.agents.opencode.model.is_empty()
+    if s == 2 { own || !a.key.is_empty() } else { !own && ms() > a.second_out && !a.free_second().is_empty() }
+}
+/// Asks Claude and Codex what they have left, unless that was a moment ago.
+fn App.fresh(mut a: App, age: u64) needs { World } {
+    a.act[HUB] = "looking at how much everyone has left"
+    for w in [CLAUDE, CODEX] {
+        if !a.has[w] || !a.cfg.agent(w).on || a.stop || a.quit { continue }
+        let t = a.uses[w].at
+        if t > ms() || t > 0 && ms() - t < age { continue } // in the future: nothing could be read, or you typed it yourself
+        a.usage(w)
+    }
+    a.act[HUB] = ""
+}
+
+// ── what they read ──
+fn App.left_line(a: App, s: u64) -> str needs { World } {
+    if s > 1 { return "free, no limit" }
+    let p: Vec<str> = []
+    for w in a.uses[s].w { p.push("${round(std.num.max(100.0 - w.percent, 0.0))}% of ${if w.mins > 20000 { "the month" } else if w.mins >= 9000 { "the week" } else { "the ${(w.mins + 30) / 60} hours" }}") }
+    if p.is_empty() { return "unknown right now" }
+    let about_ = if a.uuc.left[s] is .Some(x) { if x.left is .Some(l) { ", very roughly ${big(l)} finished lines of code" } else { "" } } else { "" }
+    "${std.text.join(p, " and ")} left$about_"
+}
+fn App.team(mut a: App, me: u64) -> str needs { World } {
+    let what: [str; 4] = ["The best of the team by far. Can do anything: architecture, the hard parts, design, judging other people's work.", "A senior engineer, a little below Claude. Strong at solid code, tests, debugging and finding mistakes. Needs to know the goal, not every step.", "An intern (Nemotron 3 Ultra). Tireless, writes a lot of decent code when told exactly which files, functions, names and behaviour. Bad at deciding things, at design, and at anything vague.", "A second intern (another free model), about like the first, a bit weaker. Good for small, clear pieces, text, tests and repetitive work."]
+    let o: Vec<str> = []
+    for s in 0..4u64 { o.push("- **${SEATS[s]}**${if s == me { " (you)" } else { "" }}: ${what[s]} ${if a.seat_free(s) { "Left: ${a.left_line(s)}." } else { "NOT AVAILABLE right now, don't hand over to him." }}") }
+    std.text.join(o, "\n")
+}
+fn quoted(t: str) -> str { "\"$t\"" }
+fn App.wish(a: App) -> str {
+    let t = "${quoted(a.n.idea)}\n\n(Exactly as they said it. Often dictated, so a word may be misheard.)"
+    for x in a.n.added { t.push("\n\nLater they added: ${quoted(x)}") }
+    t
+}
+fn App.so_far(a: App) -> str {
+    let o: Vec<str> = []
+    if !a.n.marks.is_empty() { let l: Vec<str> = []; for m in a.n.marks { l.push("- [${if m.done { "x" } else { " " }}] ${m.what}") }; o.push("## Benchmarks\n${std.text.join(l, "\n")}") }
+    if !a.n.turns.is_empty() { let l: Vec<str> = []; for i in 0..a.n.turns.len() { let t = a.n.turns[i]; l.push("${i + 1}. ${t.who}: ${t.did} (${t.files} file${s_of(t.files)} changed)") }; o.push("## Who did what\n${std.text.join(l, "\n")}") }
+    if !a.n.check.is_empty() && !a.n.seen.is_empty() { o.push("## The check\nhive ran `${a.n.check}` after the last turn: ${a.n.seen}") }
+    if o.is_empty() { "" } else { "${std.text.join(o, "\n\n")}\n\n" }
+}
+fn handing(lead: bool) -> str {
+    let end = if lead { "\"done\" when it's really finished (only you can say that)" } else { "you can't say \"done\": when nothing is left to build, hand over to claude for the review" }
+    "## How you hand over
+hive is a program, not an AI. It waits for one file: `.hive/instructions.json`. **The moment that file exists, hive carries it out and the next one starts.** Nobody presses anything. So finish all your work first, and write that file as the very last thing you do, once, in one go. Write it too early and two people work in the same files at the same time.
+
+```json
+{
+  \"summary\": \"one sentence: what you did\",
+  \"benchmarks\": [{\"what\": \"the app starts and shows an empty list\", \"done\": true}, {\"what\": \"tasks can be added and survive a restart\", \"done\": false}],
+  \"check\": \"one command that builds and tests everything and then exits, or \\\"\\\" while there is none\",
+  \"run\": \"the command that starts the app, or \\\"\\\"\",
+  \"next\": \"claude | codex | nemotron | intern2 | done\",
+  \"prompt\": \"everything the next one needs to know\"
+}
+```
+
+- **next**: one of the team. Who fits what's left best, and has enough left for it? $end.
+- **prompt**: only for the very next one, not for everybody after him. He decides who comes after him, from what's really there by then. He also gets the team, the user's words, the benchmarks and `.hive/roadmap.md`, but not what you were thinking: say exactly which files to write, what goes in, which names and shapes to use, what to leave alone, and how he knows he's done. The weaker he is, the more exact. Give him one good piece of work, not everything that's left.
+- **benchmarks**: the whole list every time, so everybody sees where it stands. \"done\" only if you've seen it work.
+- **check**: plain build or test commands only (npm, node, python, cargo and so on, joined with &&). hive runs it after every turn and tells the next one how it went.
+
+## Rules
+- One at a time, and right now that's you. Don't start other agents or helpers.
+- Nobody reads what you write in the chat. Don't greet, explain or ask; decide yourself.
+- Stay in this folder. Don't commit, push, publish, install things globally or leave a server running.
+- No placeholders, no TODO, no pretending something works. Never weaken or delete a test to make it pass.
+- Don't touch other files in `.hive`."
+}
+fn App.p_boss(mut a: App, me: u64, first: bool) -> str needs { World } {
+    let who = if me == 0 { "You are Claude: CEO, founder and lead engineer of this team. You're the one everybody counts on, and the only one who reads this file." } else { "Claude is out of usage right now, so you, ${SEATS[me]}, take his place: you lead this team until he's back." }
+    let job = if first { "## Your turn: the plan
+Create the whole roadmap for this app, then get it going.
+
+1. Think about what would make this app great, and what it needs. Look at what's in the folder already.
+2. Decide who does what, and **who should build first**. That's different for every app. A simple one: let an intern build it straight away and save your usage. An advanced one: get the structure down yourself first (folders, the main types, how the parts talk to each other, the hard core), and let the others fill in the blueprint. Something tiny: just do it yourself and say done. Use what everybody has left: the interns cost nothing, and keep enough of yours for the review at the end.
+3. Write the plan to `.hive/roadmap.md`: what gets built, the decisions everybody has to follow (language, files, names, data, look), the order with who does which part, and the benchmarks that show how far it is. Plan real automated tests in. Everybody after you reads it.
+4. If you go first, build your part now, completely.
+5. As the very last thing, hand over." } else { "## Your turn: ${if a.n.order.is_empty() { "it's back with you" } else { "what you were handed" }}
+${a.n.order}
+
+Look at it as the boss who has to put his name on it. Read the code, run it, run the tests, compare it with what the user asked for and with `.hive/roadmap.md`. Then:
+- Not good enough yet? Fix small things yourself. For more, hand it to whoever fits and say exactly what's wrong. Update `.hive/roadmap.md` if the plan changes.
+- Everything they asked for is there and works? Then \"next\" is \"done\", \"prompt\" is \"\", and \"summary\" tells the user in one or two plain sentences what they've got." }
+    let auto = if a.auto_on() { "\n- The user isn't here and gave you full permission in this folder until ${long(a.s.auto - ms())} from now. There's time, so make it really good before you say done." } else { "" }
+    let tree = a.tree()
+    let team = a.team(me)
+    "# ${if me == 0 { "prompt.md" } else { "Your turn" }}
+
+$who
+
+## Your team, and how much each has left right now
+$team
+
+## What the user wants
+${a.wish()}
+
+${a.so_far()}$job
+
+## In the folder now (a ${if a.env.win { "Windows" } else { "Linux or Mac" }} PC)
+$tree
+
+${handing(true)}$auto
+"
+}
+fn App.p_hand(mut a: App, me: u64) -> str needs { World } {
+    let from = if a.n.turns.is_empty() { "claude" } else { a.n.turns[a.n.turns.len() - 1].who.clone() }
+    let sub = if seat_named(a.n.to) is .Some(s) { if s != me { "\n\n(This was meant for ${SEATS[s]}. He's not available, so it's yours.)" } else { "" } } else { "" }
+    let team = a.team(me)
+    "# Your turn, ${SEATS[me]}
+
+You're one of a small team that builds an app, one after the other. Claude leads it. The plan is in `.hive/roadmap.md`: read it first.
+
+## What you do now
+From $from:
+
+${a.n.order}$sub
+
+Do all of it, and check that it works. If something in it is wrong or impossible, do what makes sense and say so when you hand over.
+
+## The app, in the user's words
+${a.wish()}
+
+${a.so_far()}## The team, and how much each has left right now
+$team
+
+## Then
+Look at what's done and what's left, tick the benchmarks, and decide who's next. Build on the plan, but go by what's really there.
+
+${handing(false)}
+"
+}
+
+// ── running it ──
+pub fn App.begin_relay(mut a: App, idea: str) needs { World } fails { Halt, Trouble } {
+    let run = a.n.run.clone()
+    let had = a.n.check.clone()
+    a.n = Night { idea: clip(idea, 20000), stage: "relay", short: true, run, check: had, to: "claude" }
+    a.s.goal = line(idea, 600)
+    a.s.note = ""
+    a.s.ended = false
+    a.s.mode = "running"
+    a.s.undone_from = ""
+    a.auto_start()
+    a.since = ms()
+    a.s.snap = a.snap().take("before this job")?
+    a.s.snap_goal = a.s.goal.clone()
+    remove(join(a.dir, "roadmap.md"))
+    let _ = try std.sys.Fs.remove_tree(join(a.dir, "prompts"))
+    a.save()
+    let goal = a.s.goal.clone()
+    a.say(YOU, goal, CLAUDE)
+    a.fresh(5000)
+}
+
+/// One turn: write what he reads, let him work, take what he hands over.
+fn App.do_relay(mut a: App) needs { World } fails { Halt, Trouble } {
+    for q in a.queue { a.n.added.push(clip(q, 8000)) }
+    a.queue.clear()
+    a.save()
+    if a.n.turns.len() >= MOST_TURNS { a.say(HUB, "$MOST_TURNS turns, that's enough"); a.relay_end("It took too many turns, so hive stopped it. Look at what's there.")?; return }
+    let want = seat_named(a.n.to) ?? 0
+    let seat = a.next_seat(want)?
+    let who = who_in(seat)
+    let boss = want == 0
+    let first = a.n.turns.is_empty()
+    if !first { a.fresh(60000) }
+    check_(a)?
+    let again = !a.n.from.is_empty()
+    if !again { a.n.from = a.snap().take("before turn ${a.n.turns.len() + 1}")?; a.save() }
+    let text = if boss { a.p_boss(seat, first) } else { a.p_hand(seat) }
+    if again { text = "$text\n## One more thing\nSomebody already started on this turn but never handed over. Look at what's there first, keep what's good, finish the rest, and then write `.hive/instructions.json`.\n" }
+    let n = a.n.turns.len() + 1
+    let copy = ".hive/prompts/$n-${SEATS[seat]}.md"
+    let file = if boss && seat == 0 { ".hive/prompt.md" } else { copy }
+    let good = write(join(a.root, copy), text)
+    if file != copy { good = write(join(a.root, file), text) && good }
+    if !good { fail Trouble { why: "can't write $file" } }
+    let answer = join(a.dir, "instructions.json")
+    remove(answer)
+    let title = if first { "the plan" } else if boss { "the boss looks at it" } else { line(a.n.order, 90) }
+    a.say(HUB, "read $file", who)
+    a.out(who, title, .Job)
+    a.act[who] = line(title, 60)
+    let model = if who == CODEX { a.codex_model() } else if who == CLAUDE { a.cfg.planner.model.clone() } else { "" }
+    let effort = if who == CLAUDE { a.cfg.planner.effort.clone() } else { "" }
+    let t0 = ms()
+    let r = a.once(who, Job { prompt: text, schema: S_NEXT.clone(), model, effort, dir: a.root.clone(), hive: a.dir.clone(), log: join(join(a.dir, "logs"), "jobs.log"), title: title.clone(), say: "Don't reply to this message. Read $file and do what it says.", answer: ".hive/instructions.json", seat: .Some(seat), hidden: a.n.hidden, limit: if a.env.fake.is_empty() || a.env.fake == "live" { 10800000 } else { 0 } }, false)
+    a.act[who] = ""
+    check_(a)?
+    let d = parse_json(read(answer)) ?? std.json.Value.Null
+    if !d.is_object() && r.ok { if r.data is .Some(v) { d = v.clone() } }
+    let why = r.error.clone()
+    if d.is_object() { why = a.take_over(d, seat, boss, ms() - t0)?; if why.is_empty() { remove(answer); return } }
+    // no handover
+    remove(answer)
+    if why == NO_TRUST { fail Trouble { why: "you said no to this folder, so nobody works in it. Enter asks again" } }
+    if why == TRUST { a.n.hidden = true; a.say(HUB, "nobody said yes to the folder, so Claude works behind the scenes"); a.save(); return }
+    a.out(who, if why.is_empty() { "didn't hand over" } else { why }, .Bad)
+    if a.wrong_model(who, r) || a.sit(who, r) { a.save(); return }
+    a.n.missed.push(SEATS[seat].clone())
+    a.save()
+    a.nap(if a.env.fake.is_empty() { 3000 } else { 10 })?
+}
+pub const NO_TRUST: str = "you said no to the folder"
+pub const TRUST: str = "waited for you to trust the folder"
+
+/// Who takes this turn: the one it's meant for, or whoever can stand in. Waits when everybody is at his limit.
+fn App.next_seat(mut a: App, want: u64) -> u64 needs { World } fails { Halt, Trouble } {
+    let waits: u64 = 0
+    while true {
+        check_(a)?
+        let tried: u64 = 0
+        for s in instead(want) {
+            let k: u64 = 0
+            for m in a.n.missed { if m == SEATS[s] { k += 1 } }
+            if k >= (if s > 1 { 1 } else { 2 }) { tried += 1; continue } // an intern gets one try, the other one is just as free
+            if a.seat_free(s) { if s != want { a.say(HUB, "${seat_label(want)} can't right now, ${seat_label(s)} takes it") }; return s }
+        }
+        if tried > 0 { a.n.missed = []; fail Trouble { why: "nobody managed this turn. Enter tries again" } }
+        let soon = a.back_at([CLAUDE, CODEX, INTERN])
+        if soon == 0 || !a.patient(waits) { let t = a.no_agents(); fail Trouble { why: t } }
+        waits += 1
+        a.act[HUB] = "waiting for a free agent"
+        let now = ms()
+        a.nap(std.num.clamp(if soon > now { soon - now } else { 0 }, if a.env.fake == "chaos" { 200 } else { 3000 }, 600000)) catch { Halt {} => { a.act[HUB] = ""; fail Halt {} } }
+        a.act[HUB] = ""
+    }
+    0
+}
+
+/// Takes what he handed over. Says what's wrong with it, or "".
+fn App.take_over(mut a: App, d: std.json.Value, seat: u64, boss: bool, took: u64) -> str needs { World } fails { Halt, Trouble } {
+    let .Some(to) = seat_named(jstr(d, "next")) else { return "handed over to nobody" }
+    let order = clip(jstr(d, "prompt"), 30000).trim()
+    if to < 9 && order.len() < 3 { return "handed over without saying what to do" }
+    let who = who_in(seat)
+    let did = line(jstr(d, "summary"), 400)
+    let c = if a.env.fake.is_empty() { safe_command(jstr(d, "check")) } else { line(jstr(d, "check"), 300) }
+    if c.is_empty() && !jstr(d, "check").trim().is_empty() { a.say(HUB, "won't run this check by itself: ${line(jstr(d, "check"), 100)}") }
+    if !c.is_empty() { a.n.check = c }
+    let run = line(jstr(d, "run"), 120)
+    if !run.is_empty() { a.n.run = run }
+    let marks: Vec<Mark> = []
+    for m in jlist(d, "benchmarks") { let w = line(jstr(m, "what"), 160); if !w.is_empty() && marks.len() < 40 { marks.push(Mark { what: w, done: jbool(m, "done") }) } }
+    if !marks.is_empty() { a.n.marks = marks }
+    let _ = a.snap().take("turn ${a.n.turns.len() + 1}: ${SEATS[seat]}")?
+    let files = a.snap().changed(a.n.from).len()
+    note(a.env, who, 0.0, a.snap().lines(a.n.from), false)
+    a.n.turns.push(Turn { who: SEATS[seat].clone(), did: if did.is_empty() { "worked on it" } else { did.clone() }, files, took })
+    a.n.idle = if files > 0 { 0 } else { a.n.idle + 1 }
+    a.n.from = ""
+    a.n.missed = []
+    a.n.hidden = false
+    a.out(who, if did.is_empty() { "done" } else { did.clone() }, .End)
+    a.n.to = if to == 9 { "claude" } else { SEATS[to].clone() }
+    a.n.order = order.clone()
+    a.save()
+    let ok = true
+    if !a.n.check.is_empty() {
+        let t = a.test()?
+        ok = t.ok
+        a.n.seen = if t.ok { "it passes." } else { "it FAILS${if t.why.is_empty() { "" } else { " (${t.why})" }}. End of its output:\n\n${t.out}" }
+    }
+    if to < 9 {
+        a.say(who, line(order, 160), who_in(to))
+        if a.n.idle >= 5 { a.relay_end("Five turns in a row changed nothing, so hive stopped it.")? }
+        a.save()
+        return ""
+    }
+    if !boss { a.n.order = "$did\n\n${SEATS[seat]} says everything is built."; a.save(); return "" }
+    if !a.queue.is_empty() { a.n.order = "You said it's done, but the user has just added something. It's above."; a.save(); return "" }
+    if !ok && a.n.bounced < 3 { a.n.bounced += 1; a.n.order = "You said it's done, but the check fails. See above."; a.say(HUB, "not done yet: the check fails", who); a.save(); return "" }
+    if a.auto_on() && a.n.more < 20 && (a.s.auto - ms() > 300000 || !a.env.fake.is_empty()) && !(a.n.more > 0 && a.n.idle > 0) {
+        a.n.more += 1
+        a.n.order = "You said it's done, and there are still ${long(a.s.auto - ms())} left. Use it like a real user would. What's missing, weak, ugly or slow? Pick what makes the biggest difference and get it done, yourself or with the team. If there's really nothing worth doing, change nothing and say done again."
+        a.say(HUB, "there's time left: what would make it better?", who)
+        a.save()
+        return ""
+    }
+    a.relay_end(did)?
+    ""
+}
+fn App.relay_end(mut a: App, said_: str) needs { World } fails { Halt, Trouble } {
+    let c = a.test()?
+    let _ = a.snap().take("after the job")?
+    a.s.files = a.snap().changed(a.s.snap)
+    a.n.used += ms() - a.since
+    a.since = 0
+    let k = a.n.turns.len()
+    a.n.stage = "end"
+    a.n.from = ""
+    a.s.mode = "idle"
+    a.s.ended = true
+    a.s.took = a.n.used
+    a.s.result = if c.ok { "ok" } else { "trouble" }
+    a.s.note = "Finished after ${span(a.n.used)}, $k turn${s_of(k)}${if c.none { "" } else if c.ok { ", the check passes" } else { ", the check does NOT pass" }}. $said_".trim()
+    let t = a.s.note.clone()
+    a.n.done.push(t.clone())
+    a.say(CLAUDE, t, YOU)
+    a.tell_you(line(t, 120))
+}
+
+// ── the picture ──
+pub fn App.in_relay(a: App) -> bool { a.n.stage == "relay" || a.n.stage == "end" && !a.n.turns.is_empty() }
+/// ✓ Claude ─ ✓ Codex ─ ● Nemotron
+pub fn App.relay_line(a: App) -> Vec<Seg> {
+    let o: Vec<Seg> = []
+    let n = a.n.turns.len()
+    let from = if n > 9 { n - 9 } else { 0 }
+    if from > 0 { o.push(seg("$from before ─ ", c_low())) }
+    for i in from..n {
+        if i > from { o.push(seg(" ─ ", c_line())) }
+        o.push(seg("✓ ${seat_label(seat_named(a.n.turns[i].who) ?? 0)}", c_dim()))
+    }
+    if a.n.stage != "end" {
+        if n > 0 { o.push(seg(" ─ ", c_line())) }
+        o.push(seg("● ", c_pink()))
+        o.push(seg("${seat_label(seat_named(a.n.to) ?? 0)}${if n == 0 { " makes the plan" } else if a.n.to == "claude" { " reviews" } else { "" }}", bold(c_hi())))
+    }
+    o
+}
+pub fn App.marks_shown(a: App, h: u64) -> Vec<Vec<Seg>> {
+    let out: Vec<Vec<Seg>> = []
+    let n = a.n.marks.len()
+    if n == 0 || h < 4 { return out }
+    let k: u64 = 0
+    for m in a.n.marks { if m.done { k += 1 } }
+    out.push([seg("$k", bold(c_hi())), seg("/$n benchmarks", c_dim())])
+    let most = std.num.min(n, h - 4)
+    let at = a.n.marks.find_index({ m => !m.done }) ?? n
+    let from = if n > most { std.num.min(if at > 1 { at - 1 } else { 0 }, n - most) } else { 0 }
+    for i in from..from + most { let m = a.n.marks[i]; out.push([seg(if m.done { "✓ " } else { "○ " }, if m.done { c_pink() } else { c_low() }), seg(m.what, if m.done { c_dim() } else { c_text() })]) }
+    out.push([])
+    out
+}
+
+test "knows who's meant" {
+    assert seat_named("Claude") == .Some(0) && seat_named("codex") == .Some(1) && seat_named("nemotron") == .Some(2) && seat_named("intern") == .Some(2)
+    assert seat_named("intern2") == .Some(3) && seat_named("Second intern") == .Some(3) && seat_named(" done ") == .Some(9) && seat_named("bob").is_none() && seat_named("").is_none()
+    assert parse_json(S_NEXT).is_some()
+}

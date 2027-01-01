@@ -72,7 +72,7 @@ fn stage_text(x: str, fast: bool, short: bool) -> str {
         "speed" => "every microsecond counts", "final" => if short { "last check" } else { "last look" }, _ => x.clone()
     }
 }
-fn App.stage(mut a: App, to: str) needs { World } {
+pub fn App.stage(mut a: App, to: str) needs { World } {
     let x = to.clone()
     if a.n.short && x == "refine" { x = "build" }
     if x == "10x" && a.lv().polish > 0 && !a.n.polished { a.n.polished = true; a.n.lap = 0; x = "polish" }
@@ -180,9 +180,10 @@ pub fn App.work(mut a: App) needs { World } {
     try {
         while a.n.stage != "end" {
             check_(a)?
-            if a.late() && a.n.stage != "final" { a.say(HUB, "the time is up, wrapping up"); a.stage("final") }
+            if a.n.stage != "relay" && a.late() && a.n.stage != "final" { a.say(HUB, "the time is up, wrapping up"); a.stage("final") }
             a.tidy_up()?
             match a.n.stage {
+                "relay" => { a.do_relay()? }
                 "design" => { a.do_design()? }
                 "refine" => { a.do_refine()? }
                 "build" => { a.do_build()? }

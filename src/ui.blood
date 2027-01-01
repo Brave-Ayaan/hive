@@ -103,6 +103,7 @@ fn mix(t: f64) -> terminal.Style {
 
 fn App.live(a: App, w: u64) -> bool { !a.act[w].is_empty() }
 fn App.model_of(a: App, w: u64) -> str {
+    if w == CLAUDE && a.cfg.flow == "relay" { return a.cfg.planner.model.clone() }
     if w == CLAUDE { a.cfg.agents.claude.model.clone() }
     else if w == CODEX { if a.cfg.agents.codex.model != "auto" { a.cfg.agents.codex.model.clone() } else if a.models.is_empty() { "" } else { a.models[0].clone() } }
     else if w == INTERN { if !a.cfg.agents.opencode.model.is_empty() { base_name(a.cfg.agents.opencode.model) } else if a.key.is_empty() { "" } else { "${base_name(free_model(a.cfg)).split("-550b")[0].clone()} · free" } }
@@ -210,6 +211,7 @@ fn App.hub_pane(a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
         if a.s.mode == "approve" && !a.n.check.is_empty() { out.push([seg("then runs: ", c_low()), seg(a.n.check, c_text())]) }
         if h > out.len() + 1 { out.push([]) }
     }
+    if a.in_relay() && h > out.len() { for l in a.marks_shown((h - out.len()) * 2 / 3) { let m: Vec<Seg> = []; for s in l { m.push(seg(s.t, s.s)) }; out.push(m) } }
     if h <= out.len() { return out }
     let left = h - out.len()
     let k = std.num.min(17, w / 4)
@@ -225,6 +227,7 @@ fn App.hub_pane(a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
 }
 /// Where the job is.
 fn App.stages(a: App) -> Vec<Seg> {
+    if a.in_relay() { return a.relay_line() }
     let all: Vec<str> = if a.n.short { ["design", "build", "review"] } else { ["design", "refine", "build", "review"] }
     if a.n.polished { all.push("polish") }
     if !a.n.short { for x in ["10x", "break", "speed"] { all.push(x.clone()) } }
@@ -305,6 +308,7 @@ fn App.welcome(mut a: App, w: u64, h: u64) -> Vec<Vec<Seg>> needs { World } {
 }
 fn say2(q: str, help: str, w: u64) -> Vec<Vec<Seg>> { let o: Vec<Vec<Seg>> = []; for l in wrap(q, w - 2) { o.push([seg(l, c_hi())]) }; o.push([seg(help, c_dim())]); o }
 
+pub const RELAY_SAYS: str = "Relay: Claude reads your exact words and what everyone has left, makes the plan and decides who builds first. Each one works, then hands over to the next by himself. At the end Claude reviews it."
 fn App.stages_shown(a: App) -> bool { !a.root.is_empty() && (a.busy() || a.n.stage == "end" && a.s.ended && !a.n.done.is_empty()) }
 fn tab(on: bool, t: str) -> Seg { seg(t, if on { bold(c_hi()) } else { c_low() }) }
 fn App.draw(mut a: App) needs { World } {
@@ -363,7 +367,7 @@ fn App.draw(mut a: App) needs { World } {
     y += m
     for l in foot { put_line(mut a.ui.scr[0].grid, 1, y, w, l); y += 1 }
     let lv = level_index(a.cfg.speed) ?? 0
-    let tag: Vec<Seg> = [seg(" ", c_line()), seg(if a.cfg.dynamic { "▰▰▰▰▰" } else { "▰".repeat(lv + 1) }, c_pink()), seg(if a.cfg.dynamic { "" } else { "▱".repeat(4 - lv) }, c_line()), seg(" ${if a.cfg.dynamic { "dynamic" } else { a.cfg.speed.clone() }}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), if a.auto_on() || a.auto_next > 0 { seg("full permission", c_pink()) } else { seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }) }, seg(if a.auto_on() { " · ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())]
+    let tag: Vec<Seg> = if a.cfg.flow == "relay" { [seg(" relay", c_pink()), seg(if a.auto_on() { " · full permission, ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · full permission, ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())] } else { [seg(" ", c_line()), seg(if a.cfg.dynamic { "▰▰▰▰▰" } else { "▰".repeat(lv + 1) }, c_pink()), seg(if a.cfg.dynamic { "" } else { "▱".repeat(4 - lv) }, c_line()), seg(" ${if a.cfg.dynamic { "dynamic" } else { a.cfg.speed.clone() }}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), if a.auto_on() || a.auto_next > 0 { seg("full permission", c_pink()) } else { seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }) }, seg(if a.auto_on() { " · ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())] }
     let tw = wide(tag)
     put_line(mut a.ui.scr[0].grid, 1, rows_ - 2, w, [seg("─".repeat(w), c_line())])
     if w > tw + 2 { put_line(mut a.ui.scr[0].grid, w - tw, rows_ - 2, tw, tag) }
@@ -579,10 +583,10 @@ fn App.key_(mut a: App, code: u32, mods: u8) needs { World } {
     if ctrl && code == 115 { a.ui.slide = .Some(level_index(a.cfg.speed) ?? 0); a.ui.info = []; return }
     if code == terminal.KEY_TAB {
         if shift {
-            a.ui.all_night = !a.ui.all_night
+            if a.cfg.flow == "relay" { a.cfg.flow = "classic"; a.ui.all_night = false } else if !a.ui.all_night { a.ui.all_night = true } else { a.cfg.flow = "relay" }
             a.cfg.mode = if a.ui.all_night { "night" } else { "quick" }
             a.cfg.save(a.env)
-            a.ui.info = [if a.ui.all_night { "All night: Claude and Codex design and review, the free intern builds, for hours, by itself." } else if a.fast() { "Quick: it starts at once and stops when the job is done." } else { "Quick: a design, a few tasks, a review. Minutes, not hours." }]
+            a.ui.info = [if a.cfg.flow == "relay" { RELAY_SAYS.clone() } else if a.ui.all_night { "All night: Claude and Codex design and review, the free intern builds, for hours, by itself." } else if a.fast() { "Quick: it starts at once and stops when the job is done." } else { "Quick: a design, a few tasks, a review. Minutes, not hours." }]
         } else { a.ui.zoom = match a.ui.zoom { .None => .Some(0), .Some(z) => if z < 3 { .Some(z + 1) } else { .None } } }
         return
     }
@@ -618,6 +622,7 @@ pub fn App.speed(mut a: App, name: str) needs { World } {
     a.cfg.dynamic = false
     a.cfg.save(a.env)
     a.ui.info = ["Speed: $name. ${level(i).does}"]
+    if a.cfg.flow == "relay" { a.ui.info.push("The relay always goes one at a time. Shift+Tab to quick or all night to use the speed.") }
     if a.s.mode == "running" { a.ui.info.push("It counts from the next step on.") }
 }
 pub fn App.ask_key(mut a: App) { a.ui.secret = true; a.ui.info = ["Paste your NVIDIA key (build.nvidia.com → Settings → API Keys) and press Enter. It stays hidden. Esc stops."] }
@@ -635,7 +640,8 @@ fn App.enter(mut a: App) needs { World } {
     let cmd = if w.is_empty() { "" } else { w[0].clone() }
     match cmd {
         "/help" | "/?" => { a.ui.info = [
-            "Say what you want, press Enter. All night builds a whole app by itself; quick does one job. Shift+Tab switches.",
+            "Say what you want, press Enter. ${RELAY_SAYS}",
+            "Shift+Tab switches: relay, quick (one job, at the speed of the slider), all night (hours of design, review and polish). Everything they read and hand over is in the project's .hive folder: prompt.md, roadmap.md, prompts.",
             "Type / or press Ctrl+P for every command. Ctrl+S is the speed slider: from one careful agent to a swarm.",
             "Tab shows one agent big, then the next. Esc goes back. Whatever you type during a job becomes a task.",
             "/auto [hours], or \"you have full permission, don't ask me anything\": it decides everything and keeps working until then. /auto off ends it.",
@@ -788,6 +794,13 @@ pub fn App.job(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
     for w in 0..3u64 { if a.has[w] && a.cfg.agent(w).on { some = true } }
     if !some { fail Trouble { why: "no agent is installed. hive doctor shows what's missing" } }
     let night = a.auto_next > 0 || a.auto_on() || (if a.plain { a.cfg.mode == "night" } else { a.ui.all_night })
+    if a.cfg.flow == "relay" {
+        if a.root.is_empty() { let p = new_project(a.cfg, guess_name(t))?; a.open(p)? }
+        a.stop = false
+        a.begin_relay(t)?
+        a.work()
+        return
+    }
     if !a.fast() && !a.has[INTERN] && a.env.fake.is_empty() { fail Trouble { why: "at low speed the intern writes the code, and OpenCode isn't installed: /setup does that. Or pick high speed (Ctrl+S)." } }
     if !a.fast() && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() && a.free_second().is_empty() { fail Trouble { why: "at low speed the free intern writes the code, and he needs an NVIDIA key first: /key. Or pick high speed (Ctrl+S)." } }
     if a.root.is_empty() { let p = new_project(a.cfg, guess_name(t))?; a.open(p)? }

@@ -61,7 +61,8 @@ for i in range(1, RUNS + 1):
     d, conf = tempfile.mkdtemp(prefix="hive cháos it's "), tempfile.mkdtemp(prefix='hive conf ')
     speed = ['low', 'medium', 'high', 'ultra', 'max'][i % 5]
     night = speed == 'low' or r() < 0.4
-    json.dump({'speed': speed, 'mode': 'night' if night else 'quick', 'approve': False, 'timeoutMin': 0.05, 'night': {'hours': 0.02, 'rounds': 2, 'passes': 1}}, open(conf + '/config.json', 'w'))
+    relay = os.environ.get('RELAY') == '1' or 'RELAY' not in os.environ and r() < 0.4
+    json.dump({'flow': 'relay' if relay else 'classic', 'speed': speed, 'mode': 'night' if night else 'quick', 'approve': False, 'timeoutMin': 0.05, 'night': {'hours': 0.02, 'rounds': 2, 'passes': 1}}, open(conf + '/config.json', 'w'))
     open(d + '/mine.txt', 'wb').write(b'yours\r\n\x00\xff')
     os.mkdir(d + '/my folder'); open(d + '/my folder/ñ.txt', 'w').write('keep')
     lib = r() < 0.5
@@ -123,7 +124,7 @@ for i in range(1, RUNS + 1):
     assert w.code == 0, f'/quit gave {w.code}'
     w.kill()
     seen[s['result']] = seen.get(s['result'], 0) + 1
-    print(f'{i:3} {speed:6} {"free " if auto else "night" if night else "quick"} {time.time() - t0:4.0f}s  {stops} stops  {kills} kills  {note[:110]}', flush=True)
+    print(f'{i:3} {speed:6} {"relay" if relay else "     "} {"free " if auto else "night" if night else "quick"} {time.time() - t0:4.0f}s  {stops} stops  {kills} kills  {note[:110]}', flush=True)
     shutil.rmtree(d, ignore_errors=True); shutil.rmtree(conf, ignore_errors=True)
 left = [x for x in os.listdir(tempfile.gettempdir() + '/hive')] if os.path.isdir(tempfile.gettempdir() + '/hive') else []
 print(f'\n{RUNS} runs survived: {seen}; copies left in the temp folder: {left}')

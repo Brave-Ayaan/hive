@@ -31,6 +31,20 @@ const mess = () => { // what a careless worker does to the project
   if (r() < 0.1) put('HANDOFF.md', 'I rewrote your notes\n');
   if (r() < 0.05) put('src/bin.dat', Buffer.from(Array.from({ length: 5000 }, () => r() * 256)));
 };
+if (/instructions\.json/.test(input)) { // the relay
+  const plan = /Your turn: the plan/.test(input);
+  if (plan) { put('.hive/roadmap.md', '# plan\n'); put('test.js', "const fs=require('fs');if(fs.existsSync('src')&&fs.readdirSync('src',{recursive:true}).some(f=>f.endsWith('.js')&&fs.readFileSync('src/'+f,'utf8').includes('BAD'))){console.log('a bad file');process.exit(1)}\n"); }
+  put(`src/r${Math.floor(r() * 9)}.js`, '// r\n'); mess();
+  if (/FAILS/.test(input) && r() < 0.7) for (const f of src()) if (fs.readFileSync(path.join('src', f), 'utf8').includes('BAD')) fs.rmSync(path.join('src', f));
+  const o = { summary: pick(['did it', '', 'x'.repeat(900)]), benchmarks: [{ what: 'works', done: r() < 0.5 }], check: `"${process.execPath}" test.js`, run: '', next: pick(name === 'claude' ? ['codex', 'nemotron', 'intern2', 'done', 'done'] : ['claude', 'codex', 'nemotron', 'done', 'bob', 'claude']), prompt: r() < 0.05 ? '' : 'write the next part' };
+  if (r() < 0.05) o.benchmarks = 'all';
+  const text = JSON.stringify(o);
+  if (r() < 0.5) put('.hive/instructions.json', r() < 0.1 ? text.slice(0, 40) : text); // some write the file, some only answer
+  if (name === 'claude') say({ type: 'result', subtype: 'success', is_error: false, result: text, structured_output: o, usage: {} });
+  else if (name === 'codex') { fs.writeFileSync(args[args.indexOf('-o') + 1], text); say({ type: 'turn.completed', usage: {} }); }
+  else say({ type: 'text', part: { text } });
+  process.exit(0);
+}
 const issue = () => ({ file: pick(['src/p1.js', 'src/p2.js', 'src/shared.js', '', '../../etc/passwd', 'src/none.js:12']), problem: pick(['wrong', 'slow', 'x'.repeat(3000)]), fix: 'fix it', severity: pick(['high', 'medium', 'low']) });
 let d;
 if (/design/.test(job)) {
