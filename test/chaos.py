@@ -67,9 +67,12 @@ for i in range(1, RUNS + 1):
     lib = r() < 0.5
     if lib: os.makedirs(d + '/node_modules/lib'); open(d + '/node_modules/lib/index.js', 'w').write('lib')
     start, t0 = files(d), time.time()
-    w = Window(d, conf); w.pump(0.8); w.type('twelve parts\r')
+    w = Window(d, conf); w.pump(0.8)
+    auto = r() < 0.5
+    if auto: w.type("you have full permission, dont ask me anything, keep working for 0.01 hours\r"); w.pump(0.3)
+    w.type('twelve parts\r')
     stops = kills = quiet = 0
-    snap = ''
+    snap, waiting = '', time.time()
     while True:
         alive, s = w.pump(0.05), state(d)
         if time.time() - t0 > 420:
@@ -78,7 +81,11 @@ for i in range(1, RUNS + 1):
             if w.code not in (0, 1) : sys.exit(f'run {i} ({speed}) CRASHED with {w.code}: {w.out[-3000:]!r}')
             sys.exit(f'run {i} ({speed}) closed by itself: {w.out[-3000:]!r}')
         m, snap = s.get('mode'), snap or s.get('snap', '')
-        if m in ('paused', 'approve'): w.type('\r'); w.pump(0.2)
+        free = s.get('auto', 0) > time.time() * 1000
+        if m not in ('paused', 'approve') or not free: waiting = time.time()
+        if m in ('paused', 'approve') and free:
+            if time.time() - waiting > 5: sys.exit(f'run {i} ({speed}) has full permission and still waits for you: {s}\n{d}')
+        elif m in ('paused', 'approve'): w.type('\r'); w.pump(0.2)
         elif m == 'idle' and s.get('ended'):
             quiet += 1
             if quiet > 12: break
@@ -87,8 +94,8 @@ for i in range(1, RUNS + 1):
         quiet = 0
         x = r()
         if m == 'running':
-            if x < 0.03: w.type('/stop\r'); stops += 1
-            elif x < 0.05: w.kill(random.choice([signal.SIGKILL, signal.SIGTERM, signal.SIGHUP])); kills += 1; w = Window(d, conf); w.pump(0.4)
+            if x < 0.03 and not auto: w.type('/stop\r'); stops += 1
+            elif 0.03 <= x < 0.05: w.kill(random.choice([signal.SIGKILL, signal.SIGTERM, signal.SIGHUP])); kills += 1; w = Window(d, conf); w.pump(0.4)
             elif x < 0.06: w.type('and one more thing\r')
             elif x < 0.09: w.resize()
             elif x < 0.12: w.type('\x13' + random.choice('12345') + '\r')
@@ -116,7 +123,7 @@ for i in range(1, RUNS + 1):
     assert w.code == 0, f'/quit gave {w.code}'
     w.kill()
     seen[s['result']] = seen.get(s['result'], 0) + 1
-    print(f'{i:3} {speed:6} {"night" if night else "quick"} {time.time() - t0:4.0f}s  {stops} stops  {kills} kills  {note[:110]}', flush=True)
+    print(f'{i:3} {speed:6} {"free " if auto else "night" if night else "quick"} {time.time() - t0:4.0f}s  {stops} stops  {kills} kills  {note[:110]}', flush=True)
     shutil.rmtree(d, ignore_errors=True); shutil.rmtree(conf, ignore_errors=True)
 left = [x for x in os.listdir(tempfile.gettempdir() + '/hive')] if os.path.isdir(tempfile.gettempdir() + '/hive') else []
 print(f'\n{RUNS} runs survived: {seen}; copies left in the temp folder: {left}')

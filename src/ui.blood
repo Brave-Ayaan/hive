@@ -306,7 +306,7 @@ fn App.draw(mut a: App) needs { World } {
     else if a.root.is_empty() { foot = say2("What do you want to make?", "plain words are fine · /help", w) }
     else if mode == "approve" { foot = say2(a.s.note, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter starts · Esc twice drops it" }, w) }
     else if mode == "paused" { foot = say2(if a.s.note.is_empty() { "Paused." } else { a.s.note.clone() }, if ms() - a.ui.last_esc < 3000 { "Esc again drops the job. The files stay as they are." } else { "Enter goes on · Esc twice drops it" }, w) }
-    else if mode == "running" { foot.push([seg("${if a.s.quick { "" } else { "goes on by itself, you can leave it · " }}/stop pauses · Tab shows one agent big", c_dim())]) }
+    else if mode == "running" { foot.push([seg("${if a.s.quick { "" } else if a.auto_on() { "full permission: it won't ask you anything · " } else { "goes on by itself, you can leave it · " }}/stop pauses · Tab shows one agent big", c_dim())]) }
     else if !a.s.note.is_empty() {
         if a.s.ended && a.s.result == "ok" && !a.n.run.is_empty() && a.n.stage == "end" { foot.push([seg("Start it with  ", c_dim()), seg(a.n.run, c_pink())]) }
         for l in say2(a.s.note, "${if a.s.ended { "${a.s.files.len()} file${s_of(a.s.files.len())} changed · /undo puts ${if a.s.files.len() == 1 { "it" } else { "them" }} back · " } else { "" }}what next?", w) { let m: Vec<Seg> = []; for s in l { m.push(seg(s.t, s.s)) }; foot.push(m) }
@@ -334,7 +334,7 @@ fn App.draw(mut a: App) needs { World } {
     y += m
     for l in foot { put_line(mut a.ui.scr[0].grid, 1, y, w, l); y += 1 }
     let lv = level_index(a.cfg.speed) ?? 0
-    let tag: Vec<Seg> = [seg(" ", c_line()), seg("▰".repeat(lv + 1), c_pink()), seg("▱".repeat(4 - lv), c_line()), seg(" ${a.cfg.speed}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }), seg(" · shift+tab ", c_low())]
+    let tag: Vec<Seg> = [seg(" ", c_line()), seg("▰".repeat(lv + 1), c_pink()), seg("▱".repeat(4 - lv), c_line()), seg(" ${a.cfg.speed}", if lv > 0 { c_pink() } else { c_dim() }), seg(" · ctrl+s   ", c_low()), if a.auto_on() || a.auto_next > 0 { seg("full permission", c_pink()) } else { seg(if a.ui.all_night { "all night" } else { "quick" }, if a.ui.all_night { c_pink() } else { c_dim() }) }, seg(if a.auto_on() { " · ${long(a.s.auto - ms())} left " } else if a.auto_next > 0 { " · ${long(a.auto_next)} " } else { " · shift+tab " }, c_low())]
     let tw = wide(tag)
     put_line(mut a.ui.scr[0].grid, 1, rows_ - 2, w, [seg("─".repeat(w), c_line())])
     if w > tw + 2 { put_line(mut a.ui.scr[0].grid, w - tw, rows_ - 2, tw, tag) }
@@ -475,6 +475,7 @@ fn App.enter(mut a: App) needs { World } {
             "Say what you want, press Enter. All night builds a whole app by itself; quick does one job. Shift+Tab switches.",
             "Ctrl+S opens the speed slider: from one careful agent to a swarm.",
             "Tab shows one agent big, then the next. Esc goes back. Whatever you type during a job becomes a task.",
+            "/auto [hours], or \"you have full permission, don't ask me anything\": it decides everything and keeps working until then. /auto off ends it.",
             "/stop pause · Enter go on · /undo the files as they were · /open a recent project · /new [name] another one · /quit",
             "/uuc how much work everyone has left · /speed low … max · /agents claude|codex|opencode on|off · /key your free NVIDIA key"] }
         "/uuc" => { a.ui.info = a.uuc.table(a.cfg) }
@@ -491,9 +492,17 @@ fn App.enter(mut a: App) needs { World } {
             a.ui.info = [std.text.join(l, " · "), "/agents codex off"]
         }
         "/key" => { a.ask_key() }
-        "/stop" => { if run { a.stop = true; a.ui.info = [] } else { a.ui.info = ["Nothing is running."] } }
+        "/auto" => {
+            let x = if w.len() > 1 { std.text.ascii_lower_str(w[1]) } else { "" }
+            let h: f64 = word_num(x)
+            if x == "off" || x == "stop" { a.ui.info = [if a.forbid() { "Full permission is over. A running job goes on the normal way." } else { "It wasn't on." }] }
+            else if x.is_empty() || x == "on" || h > 0.0 { a.allow(h, "") }
+            else { a.allow(0.0, t[5..t.len()].clone().trim()) }
+        }
+        "/stop" => { let was = a.forbid(); if run { a.stop = true; a.ui.info = if was { ["Stopping. Full permission is over too, /auto gives it again."] } else { [] } } else { a.ui.info = ["Nothing is running."] } }
         "/quit" | "/exit" | "/q" => { a.quit = true }
         _ => {
+            if !cmd.starts_with("/") { if says_auto(t) is .Some((h, job)) { a.allow(h, if job { t.clone() } else { "" }); return } }
             if run {
                 if t.is_empty() { return }
                 if cmd.starts_with("/") { a.ui.info = ["stop the job first (/stop)"]; return }
@@ -540,6 +549,7 @@ fn App.act_(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
             match r { .Ok(_v) => { a.ui.info = ["The key works. It's saved, ${save_key(a.env, rest)}."] }, .Err(e) => { a.key = old; a.ui.info = ["$e. The key isn't saved."] } }
         }
         "/drop" => { a.n = Night {}; a.s.mode = "idle"; a.s.ended = false; a.s.note = ""; a.say(HUB, "job dropped, the files stay as they are"); a.save() }
+        "/more" => { a.go_on()? }
         "/undo" => { if a.root.is_empty() { fail Trouble { why: "no project is open" } }; let r = a.undo()?; a.ui.info = [r] }
         "/new" => { let name = if rest.is_empty() { "project" } else { rest.clone() }; a.leave(); let p = new_project(a.cfg, name)?; a.open(p)? }
         "/open" => {
@@ -569,7 +579,7 @@ pub fn App.job(mut a: App, t: str) needs { World } fails { Halt, Trouble } {
     let some = false
     for w in 0..3u64 { if a.has[w] && a.cfg.agent(w).on { some = true } }
     if !some { fail Trouble { why: "no agent is installed. hive doctor shows what's missing" } }
-    let night = if a.plain { a.cfg.mode == "night" } else { a.ui.all_night }
+    let night = a.auto_next > 0 || a.auto_on() || (if a.plain { a.cfg.mode == "night" } else { a.ui.all_night })
     if !a.fast() && !a.has[INTERN] && a.env.fake.is_empty() { fail Trouble { why: "at low speed the intern writes the code, and OpenCode isn't installed: npm install -g opencode-ai. Or pick high speed (Ctrl+S)." } }
     if !a.fast() && a.key.is_empty() && a.cfg.agents.opencode.model.is_empty() && a.env.fake.is_empty() { fail Trouble { why: "at low speed the free intern writes the code, and he needs an NVIDIA key first: /key. Or pick high speed (Ctrl+S)." } }
     if a.root.is_empty() { let p = new_project(a.cfg, guess_name(t))?; a.open(p)? }

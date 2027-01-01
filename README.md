@@ -115,6 +115,21 @@ Once the app works, a change that breaks the tests is fixed or taken back. Close
 
 `HANDOFF.md` in the project is the shared memory. `PROMPT.md` holds the rules every agent gets, and you can edit it.
 
+## Full permission
+
+Going to bed? Say it in your own words:
+
+> you have full permission, don't ask me anything, keep working for 8 hours
+
+or type `/auto 8`. Without a number it's 10 hours. Put it in the same message as the job, before it, or in the middle of one. Until the time is up, hive:
+
+- **never asks.** It picks what fits best and goes on
+- **waits out limits** and sign-in problems, and tries errors again, a little later each time
+- **goes on after a crash** or a closed window, as soon as you open hive again
+- **finds more to do** when the job is done: what you asked for that's missing, what would confuse someone, missing tests. Each round is built, reviewed and tested like the first. It stops early only when two agents in a row find nothing worth doing
+
+It's permission to decide, not to go anywhere: everything under [Safety](#safety) still counts, agents are told never to push or publish, and `/undo` takes the whole night back. `/stop` or `/auto off` ends it. Without the window: `hive run "…" --yes --auto 8`.
+
 ## UUC, the unified usage counter
 
 20% of Codex and 20% of Claude aren't the same amount of work. So hive turns both into one unit:
@@ -140,6 +155,7 @@ Claude and Codex stop at 90% of their limits by default and come back when they 
 | **Shift+Tab** | quick or all night |
 | **Tab** | one agent big, then the next |
 | `/stop`, Enter | pause, go on |
+| `/auto 8`, `/auto off` | full permission for 8 hours, or the end of it |
 | `/undo` | the files as they were before the job |
 | `/open` | a recent project |
 | `/uuc` | how much work everyone has left |
@@ -204,6 +220,7 @@ hive runs on one thread. Whoever has to wait calls `App.tick`, which draws the w
 | `git.blood` | snapshots and copies, in a private git folder |
 | `agent.blood`, `proc.blood` | starting Claude Code, Codex and OpenCode |
 | `gate.blood` | keeps your NVIDIA key away from the intern |
+| `auto.blood` | full permission |
 | `uuc.blood` | the usage counter |
 | `ui.blood` | the window |
 

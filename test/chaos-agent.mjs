@@ -38,6 +38,7 @@ if (/design/.test(job)) {
   for (let i = 1; i <= n; i++) tasks.push({ title: `part ${i}`, files: [r() < 0.2 ? 'src/shared.js' : `src/p${i}.js`], needs: r() < 0.3 ? [1 + Math.floor(r() * (n + 3))] : [], do: `write part ${i}` }); // some needs point at themselves, in circles or nowhere
   d = { spec: 'x', facts: ['f'], check: `"${process.execPath}" test.js`, bench: r() < 0.3 ? `"${process.execPath}" -e 0` : '', tasks };
 } else if (/look|review|tear apart|hunt/.test(job)) d = { summary: '', issues: Array.from({ length: r() < 0.6 ? 0 : Math.ceil(r() * 5) }, issue) };
+else if (/still missing/.test(job)) d = { spec: '', facts: [], check: '', bench: '', run: '', tasks: Array.from({ length: r() < 0.4 ? 0 : Math.ceil(r() * 3) }, (_, i) => ({ title: `part ${20 + i}`, files: [`src/p${20 + i}.js`], needs: [], do: 'write it' })) };
 else if (/bugs real/.test(job)) d = { verdicts: Array.from({ length: 12 }, (_, i) => ({ n: i - 2, real: r() < 0.4, fix: 'y' })) };
 else {
   if (/set up$/.test(job)) { put('test.js', "const fs=require('fs');const w=d=>fs.readdirSync(d,{withFileTypes:true}).some(e=>e.isDirectory()?w(d+'/'+e.name):e.name.endsWith('.js')&&fs.readFileSync(d+'/'+e.name,'utf8').includes('BAD'));if(fs.existsSync('src')&&w('src')){console.log('a bad file');process.exit(1)}\n"); put('src/shared.js', '// shared\n'); }

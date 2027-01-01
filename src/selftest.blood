@@ -48,6 +48,7 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(both.contains("from 11") && both.contains("from 12"), "two that change the same lines both end up in")
         s.ok(exists(join(root, "src/a.js")) && exists(join(root, "src/b.js")), "a piece that's too big gets split")
         s.ok(heard(a, "found it: \"piece 7\" broke") && read(join(root, "src/p7.js")) == "// 7\n" && read(join(root, "src/p8.js")).starts_with("// 8\n"), "hive finds the one bad piece by itself and only does that one again")
+        s.ok(exists(join(root, "src/p9.js")) && jobs.count("piece 9|") >= 2, "an agent that says done but wrote nothing doesn't get away with it")
         let p1 = read(join(root, "src/p1.js"))
         s.ok(p1.contains("fixed") && p1.contains("polished") && read(join(root, "src/p2.js")).contains("fixed"), "bugs get fixed at the same time, then it's polished")
         let left = std.sys.Fs.list(a.copies()) ?? Vec.new<std.sys.DirEntry>()
@@ -73,6 +74,11 @@ pub fn selftest() -> u8 needs { World } {
         s.ok(jobs2.contains("claude|are these 2 bugs real") && b.n.pass == 2, "a senior throws out bugs the intern made up")
         s.ok(read(join(root2, "src/slow.js")) == "slow=30\n" && !read(join(root2, "src/p1.js")).contains("pointless") && b.n.base < b.n.first, "only changes that are measurably faster stay")
         s.ok((b.uuc.total ?? 0.0) > 0.0 && b.memory().contains("unlimited"), "UUC counts the work left and tells every agent")
+        b.auto_next = 3600000
+        let more_ = try b.go_on()
+        s.ok(more_.is_ok() && b.n.stage == "end" && b.n.turn == 1 && exists(join(root2, "src/extra.js")) && heard(b, "nothing left that's worth doing"), "with full permission it finds more to do by itself, and stops when there's nothing left")
+        let u2 = try b.undo()
+        s.ok(u2.is_ok() && !exists(join(root2, "src/extra.js")) && exists(join(root2, "src/tenx.js")), "undo takes back only what it did on its own")
         b.end()
     } catch { Trouble { why } => { s.ok(false, why) } }
     let _ = try std.sys.Fs.remove_tree(base)

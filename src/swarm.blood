@@ -78,10 +78,9 @@ fn App.pool(mut a: App, move work: Vec<Piece>, label: str) -> Vec<Piece> needs {
             if some { // tasks that wait for each other, or that everybody failed once: let them go
                 for k in 0..a.sw.p.len() { if a.sw.p[k].st == .Wait { if !a.sw.p[k].needs.is_empty() && a.stuck() { a.sw.p[k].needs = []; freed = true }; for w in 0..3u64 { if a.sw.p[k].no[w] { a.sw.p[k].no[w] = false; freed = true } } } }
             } else {
-                let soon: u64 = 0
-                for w in 0..3u64 { let u = a.bench[w].until; if !a.bench[w].why.is_empty() && u > 0 && (soon == 0 || u < soon) { soon = u } }
+                let soon = a.back_at([CLAUDE, CODEX, INTERN])
                 waits += 1
-                if soon == 0 || waits > 60 {
+                if soon == 0 || !a.patient(waits) {
                     a.s.mode = "paused"
                     a.s.note = a.no_agents()
                     let t = a.s.note.clone()
@@ -200,6 +199,12 @@ fn App.finished(mut a: App, move w: Worker) needs { World } fails { Trouble } {
     if !lent.dir.is_empty() { a.snap().drop(mut lent) }
     if move out is .Err(e) { fail e }
 }
+/// Which of these files aren't there, "" when they all are. An agent can say "done" and have written nothing.
+fn App.absent(a: App, files: Vec<str>) -> str needs { World } {
+    let out: Vec<str> = []
+    for f in files { if !f.contains("*") && !f.ends_with("/") && !f.trim().is_empty() && !exists(join(a.root, f)) { out.push(f.clone()) } }
+    head(std.text.join(out, ", "), 200)
+}
 fn App.landed(mut a: App, at: u64, who: u64, r: Answer, mut lent: Copy) needs { World } fails { Trouble } {
     let id = a.sw.p[at].id
     let kind = a.sw.p[at].kind.clone()
@@ -245,8 +250,10 @@ fn App.landed(mut a: App, at: u64, who: u64, r: Answer, mut lent: Copy) needs { 
     let title = "#$id ${line(a.sw.p[at].title, 80)}"
     let step = a.snap().collect(mut lent, title)?
     let .Some(sha) = step else {
-        if jstr(d, "status") == "failed" {
-            a.out(who, "#$id $said_", .Bad)
+        let gone = if kind == "build" { a.absent(a.sw.p[at].files) } else { "" }
+        if jstr(d, "status") == "failed" || !gone.is_empty() {
+            if !gone.is_empty() { a.sw.p[at].again = "Somebody said this was done, but wrote nothing: $gone doesn't exist. Really write it, inside your own folder." }
+            a.out(who, if gone.is_empty() { "#$id $said_" } else { "#$id said done, but $gone isn't there" }, .Bad)
             a.sw.p[at].no[who] = true
             a.sw.p[at].tries += 1
             a.sw.p[at].st = if a.sw.p[at].tries >= 3 { .Failed } else { .Wait }

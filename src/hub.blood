@@ -45,6 +45,8 @@ pub linear struct App {
     /// pause what's running
     stop: bool = false
     quit: bool = false
+    /// full permission for the next job, in ms
+    auto_next: u64 = 0
     id: u64 = 0
     beat: u64 = 0
     since: u64 = 0
@@ -68,6 +70,8 @@ pub fn App.busy(a: App) -> bool { a.n.stage != "" && a.n.stage != "end" }
 
 // ── the project ──
 pub fn App.save(mut a: App) needs { World } {
+
+    if a.s.mode == "running" && !a.s.quick && a.since > 0 { let now = ms(); a.n.used += now - a.since; a.since = now } // a crash doesn't lose the time
     if a.root.is_empty() { return }
     let _ = write(join(a.dir, "state.json"), std.json.encode(a.s))
     let _ = write(join(a.dir, "job.json"), std.json.encode(a.n))
@@ -266,7 +270,7 @@ fn App.launch(mut a: App, who: u64, job: Job) -> Run needs { World } fails { Tro
     }
     Run.start(a.env, a.cfg, who, job, port, a.gate.pass, a.id)?
 }
-fn App.rules(a: App) -> str needs { World } { let t = read(join(a.root, "PROMPT.md")); clip(if t.trim().is_empty() { RULES.clone() } else { t }, 4000) }
+fn App.rules(a: App) -> str needs { World } { let t = read(join(a.root, "PROMPT.md")); "${clip(if t.trim().is_empty() { RULES.clone() } else { t }, 4000)}${if a.auto_on() { "\n$DECIDE" } else { "" }}" }
 
 /// Marks an agent as out for a while. True when it's that kind of failure.
 fn App.sit(mut a: App, who: u64, r: Answer) -> bool needs { World } {
@@ -311,9 +315,8 @@ pub fn App.ask(mut a: App, given: Vec<u64>, q: Ask) -> Option<(u64, std.json.Val
         check(a)?
         let .Some(w) = who else {
             for x in chain { if tries[x] >= 3 { return .None } }
-            let soon: u64 = 0
-            for x in chain { let u = a.bench[x].until; if !a.bench[x].why.is_empty() && u > 0 && (soon == 0 || u < soon) { soon = u } }
-            if soon > 0 && waits < 60 {
+            let soon = a.back_at(chain)
+            if soon > 0 && a.patient(waits) {
                 waits += 1
                 a.act[HUB] = "waiting for a free agent"
                 let now = ms()

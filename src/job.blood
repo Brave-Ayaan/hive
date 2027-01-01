@@ -83,7 +83,7 @@ fn App.stage(mut a: App, to: str) needs { World } {
 }
 
 pub fn App.worked(a: App) -> u64 needs { World } { a.n.used + if a.s.mode == "running" && a.since > 0 { ms() - a.since } else { 0 } }
-fn App.late(a: App) -> bool needs { World } { a.worked().to_f64() > a.cfg.night.hours * 3600000.0 }
+fn App.late(a: App) -> bool needs { World } { if a.s.auto > 0 { return !a.auto_on() }; a.worked().to_f64() > a.cfg.night.hours * 3600000.0 }
 
 /// Starts a job in the open project.
 pub fn App.begin(mut a: App, idea: str, short: bool) needs { World } fails { Halt, Trouble } {
@@ -95,6 +95,7 @@ pub fn App.begin(mut a: App, idea: str, short: bool) needs { World } fails { Hal
     a.s.ended = false
     a.s.mode = "running"
     a.s.undone_from = ""
+    a.auto_start()
     a.since = ms()
     a.s.snap = a.snap().take("before this job")? // before anything is written, so undo takes everything back
     a.s.snap_goal = a.s.goal.clone()
@@ -170,6 +171,10 @@ pub fn App.work(mut a: App) needs { World } {
     for w in 0..3u64 { a.bench[w] = Bench {} }
     a.save()
     let bad: str = ""
+    let fails: u64 = 0
+    let last: u64 = 0
+    while true {
+    bad = ""
     try {
         while a.n.stage != "end" {
             check_(a)?
@@ -195,6 +200,16 @@ pub fn App.work(mut a: App) needs { World } {
         Trouble { why } => { bad = why }
     }
     for w in 0..4u64 { a.act[w] = "" }
+    if bad.is_empty() || !a.auto_on() || a.stop || a.quit { break }
+    // full permission: try again, a little later each time. Six in a row, and it isn't going to work
+    fails = if ms() - last > 3600000 { 1 } else { fails + 1 }
+    last = ms()
+    if fails > 6 { break }
+    let t = if a.env.fake.is_empty() { std.num.min(15000 << fails, 600000) } else { 100 }
+    a.say(HUB, "went wrong: $bad. Trying again in ${span(t)}")
+    a.nap(t) catch { Halt {} => {} }
+    if a.stop || a.quit { bad = ""; break }
+    }
     a.hunt = ""
     a.sw.live = false
     keep_awake(false)
@@ -225,7 +240,7 @@ fn App.do_design(mut a: App) needs { World } fails { Halt, Trouble } {
     a.take(d)?
     a.say(who, "design ready: ${a.n.tasks.len()} task${s_of(a.n.tasks.len())}", ALL)
     a.stage("refine")
-    if a.n.short && !a.fast() && a.cfg.approve && !a.plain {
+    if a.n.short && !a.fast() && a.cfg.approve && !a.plain && !a.auto_on() {
         a.s.mode = "approve"
         a.s.note = "Start these ${a.n.tasks.len()} task${s_of(a.n.tasks.len())}?"
         a.ui.bell = true
@@ -288,6 +303,12 @@ fn App.do_build(mut a: App) needs { World } fails { Halt, Trouble } {
         let more = if a.fast() { " Many developers start from what you leave here." } else { "" }
         let hands = a.hands()
         let r = a.change("task ${i + 1} of $total: ${t.title}", "${build_body(t)}$more", hands, i > 0)?
+        let gone = a.absent(t.files)
+        if !gone.is_empty() && a.snap().changed(r.before).is_empty() {
+            a.say(HUB, "said done, but $gone isn't there. Once more")
+            r = a.change("task ${i + 1} again: ${t.title}", "${build_body(t)}$more\n\nSomebody said this was done, but wrote nothing: $gone doesn't exist. Really write it.", if a.fast() { [CODEX, CLAUDE, INTERN] } else { [INTERN, CODEX] }, i > 0)?
+            if !a.absent(t.files).is_empty() && a.snap().changed(r.before).is_empty() { a.n.open.push(Issue { file: t.files[0].clone(), problem: "not built yet: ${t.title}", fix: head(t.body, 700) }) }
+        }
         a.n.tasks[i].ok = true
         a.n.done.push("${t.title}${if r.ok { "" } else { " (check not passing yet)" }}")
         a.n.i += 1
@@ -544,11 +565,13 @@ fn App.do_final(mut a: App) needs { World } fails { Halt, Trouble } {
     }
     if !a.late() { a.tenx(CLAUDE)?; a.tenx(CODEX)? }
     let c = a.test()?
+    if a.more(c.ok)? { return }
     let _ = a.snap().take("after the job")?
     a.s.files = a.snap().changed(a.s.snap)
     a.n.used += ms() - a.since
     a.since = 0
-    let p: Vec<str> = [if a.n.peak > 1 { "${a.n.pieces} piece${s_of(a.n.pieces)}, up to ${a.n.peak} at once" } else { "${a.n.i} task${s_of(a.n.i)} built" }, "${a.n.fixed} bug${s_of(a.n.fixed)} fixed"]
+    let p: Vec<str> = [if a.n.peak > 1 { "${a.n.pieces} piece${s_of(a.n.pieces)}, up to ${a.n.peak} at once" } else { "${a.n.i + a.n.built} task${s_of(a.n.i + a.n.built)} built" }, "${a.n.fixed} bug${s_of(a.n.fixed)} fixed"]
+    if a.n.turn > 0 { p.push("${a.n.turn} extra round${s_of(a.n.turn)}") }
     if a.n.first > 0 && a.n.base < a.n.first { p.push("${(a.n.first - a.n.base) * 100 / a.n.first}% faster") }
     p.push(if c.none { "no check command" } else if c.ok { "the check passes" } else { "the check does NOT pass" })
     a.n.stage = "end"

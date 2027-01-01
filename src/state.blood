@@ -35,6 +35,8 @@ pub struct Night {
     /// a change that's only half done starts here
     half: str = ""
     looked: bool = false
+    /// full permission: extra rounds so far, and the tasks built in the ones before
+    turn: u64 = 0, built: u64 = 0
 }
 @derive(std.Json)
 pub struct State {
@@ -51,6 +53,8 @@ pub struct State {
     restore: str = ""
     quick: bool = false
     undone_from: str = ""
+    /// full permission until then, 0 for none
+    auto: u64 = 0
 }
 
 /// A piece of work for the swarm.

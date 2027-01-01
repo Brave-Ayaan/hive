@@ -6,6 +6,7 @@ namespace hive
 const HELP: str = "hive                       open the window here, or pick a project
 hive new [name]            start a new project
 hive run \"…\" --yes         one job without the window (--night, --speed low|medium|high|ultra|max)
+hive run \"…\" --yes --auto 8   full permission for 8 hours: never asks, waits out limits, keeps improving it
 hive undo                  put the files back as they were before the last job
 hive uuc                   how much work Claude and Codex have left, in lines of code
 hive key                   save your free NVIDIA key (typed hidden)
@@ -115,9 +116,10 @@ fn windowed(move e: Env, move c: Cfg, root: str, key: bool = false) -> u8 needs 
     a.end()
     if bad.is_empty() { 0 } else { p(bad); 1 }
 }
-fn run_plain(move e: Env, move c: Cfg, root: str, text: str) -> u8 needs { World } {
+fn run_plain(move e: Env, move c: Cfg, root: str, text: str, hours: f64 = 0.0) -> u8 needs { World } {
     let a = App.new(move e, move c, Ui.none())
     a.plain = true
+    a.auto_next = (hours * 3600000.0).to_u64()
     let bad = ""
     try { a.open(root)?; a.job(text)?; while !a.queue.is_empty() && a.s.mode == "idle" { let q = a.queue.remove(0) ?? ""; a.job(q)? } } catch { Trouble { why } => { bad = why }, Halt {} => {} }
     if !bad.is_empty() { p(bad) } else if a.s.mode == "paused" { p(a.s.note) }
@@ -156,11 +158,17 @@ pub fn main() -> u8 {
             "run" => {
                 let words: Vec<str> = []
                 let yes = false
+                let auto: f64 = 0.0
                 c.mode = "quick"
                 let i: u64 = 1
                 while i < args.len() {
                     match args[i] {
                         "--yes" | "-y" => { yes = true }
+                        "--auto" => {
+                            auto = if i + 1 < args.len() { word_num(args[i + 1]) } else { 0.0 }
+                            if auto > 0.0 { i += 1 } else { auto = c.night.hours }
+                            auto = std.num.clamp(auto, 0.01, 72.0)
+                        }
                         "--night" => { c.mode = "night" }
                         "--speed" => { i += 1; if i >= args.len() || level_index(args[i]).is_none() { p("speeds: low, medium, high, ultra, max"); return 2 }; c.speed = args[i].clone() }
                         _ => { words.push(args[i].clone()) }
@@ -170,7 +178,7 @@ pub fn main() -> u8 {
                 let text = std.text.join(words, " ")
                 if text.trim().is_empty() { p("what should it do?  hive run \"add a dark mode\" --yes"); return 2 }
                 if !yes { p("Agents will change files in $here without asking. Add --yes to start."); return 2 }
-                run_plain(move e, move c, here, text)
+                run_plain(move e, move c, here, text, auto)
             }
             "undo" => {
                 let a = App.new(move e, move c, Ui.none())

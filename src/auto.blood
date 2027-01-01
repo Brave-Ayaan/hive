@@ -1,0 +1,142 @@
+/// Full permission: "you can do everything, don't ask me anything, keep working". Until the time is up hive waits for
+/// nobody: no approvals, limits are waited out, errors are tried again, a closed window goes on when it's opened again,
+/// and a finished job turns into the next round. What agents may touch stays the same: this project, nothing else.
+namespace hive
+
+/// 10h, 7h 20m, 35m
+pub fn long(t: u64) -> str { let m = std.num.max((t + 30000) / 60000, 1); if m < 60 { "${m}m" } else if m % 60 == 0 { "${m / 60}h" } else { "${m / 60}h ${m % 60}m" } }
+pub fn App.auto_on(a: App) -> bool needs { World } { a.s.auto > ms() }
+
+fn word_num(w: str) -> f64 {
+    let t = w.split("-")
+    let x = t[t.len() - 1].clone()
+    let n = std.num.parse_f64(x) ?? 0.0
+    if n > 0.0 && n < 1000.0 { return n }
+    let names = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+    for i in 0..names.len() { if names[i] == x { return (i + 1).to_f64() } }
+    0.0
+}
+/// Does this say "do everything, don't ask, keep going"? Gives the hours (0 when it names none) and whether there's a job in it too.
+/// One hint alone isn't enough: "don't ask me for a password" can be a wish for the app.
+pub fn says_auto(text: str) -> Option<(f64, bool)> {
+    let t = std.text.ascii_lower_str(text).replace("’", "'").replace("\n", " ")
+    let may = has_any(t, ["rmission", "approval"]) && has_any(t, ["full", "everything", "anything", "whatever", "all "])
+    let ask = has_any(t, ["don't ask", "dont ask", "do not ask", "not ask me", "ask me nothing", "without asking"])
+    let go = has_any(t, ["keep working", "keep going", "work until", "until i wake", "while i sleep", "going to sleep", "overnight", "all night", "don't stop", "dont stop", "do not stop", "without stopping"])
+    let n: u64 = 0
+    for x in [may, ask, go] { if x { n += 1 } }
+    if n < 2 && !(may && has_any(t, ["you have", "you got", "i give you"])) { return .None }
+    let hours: f64 = 0.0
+    let job = false
+    let w = t.replace(",", " ").replace("!", " ").replace(":", " ").replace(". ", " ").split_whitespace()
+    for i in 0..w.len() {
+        if i > 0 && w[i].starts_with("hour") { hours = word_num(w[i - 1]) }
+        if match w[i] { "make" | "build" | "create" | "write" | "add" | "fix" | "change" | "improve" | "remove" | "redo" | "rewrite" | "design" | "implement" | "turn" | "refactor" => true, _ => false } { job = true }
+    }
+    .Some((hours, job))
+}
+
+/// Turns it on for so many hours (0: as long as a night is). `job` is what you want, "" when you only gave permission.
+pub fn App.allow(mut a: App, hours: f64, job: str) needs { World } {
+    let h = std.num.clamp(if hours > 0.0 { hours } else { a.cfg.night.hours }, 0.01, 72.0)
+    let t = (h * 3600000.0).to_u64()
+    let run = a.s.mode == "running"
+    let wait = a.s.mode == "approve" || a.s.mode == "paused"
+    a.auto_next = 0
+    if run && !a.s.quick || wait { a.s.auto = ms() + t; a.save() } else { a.auto_next = t }
+    a.ui.info = ["Full permission for ${long(t)}: hive decides everything, waits out the limits and keeps improving it until then. /stop or /auto off ends it."]
+    if !a.root.is_empty() { a.say(HUB, "full permission for ${long(t)}") }
+    if !job.is_empty() { if run { a.queue.push(job.clone()); a.say(HUB, "queued: ${line(job, 80)}") } else { a.ui.todo.push(job.clone()) } }
+    else if wait { a.ui.todo.push("") }
+    else if !run && !a.root.is_empty() && a.n.stage == "end" && !a.n.idea.is_empty() { a.ui.todo.push("/more") }
+    else if !run { a.ui.info.push("Now say what you want made.") }
+}
+pub fn App.forbid(mut a: App) -> bool needs { World } {
+    let was = a.auto_on() || a.auto_next > 0
+    a.s.auto = 0
+    a.auto_next = 0
+    if was && !a.root.is_empty() { a.say(HUB, "full permission is over"); a.save() }
+    was
+}
+/// The job starts: permission given before it counts from now.
+pub fn App.auto_start(mut a: App) needs { World } {
+    if a.auto_next > 0 { a.s.auto = ms() + a.auto_next; a.auto_next = 0 } else if !a.auto_on() { a.s.auto = 0 }
+}
+/// Goes on with a finished job, as a job of its own, so undo takes back only this.
+pub fn App.go_on(mut a: App) needs { World } fails { Trouble } {
+    if a.root.is_empty() || a.n.stage != "end" || a.n.idea.is_empty() { fail Trouble { why: "there's no finished job here to go on with" } }
+    if a.auto_next == 0 && !a.auto_on() { a.auto_next = (a.cfg.night.hours * 3600000.0).to_u64() }
+    a.auto_start()
+    a.s.snap = a.snap().take("before going on")?
+    a.s.snap_goal = "going on with: ${a.s.goal}"
+    a.s.undone_from = ""
+    a.s.ended = false
+    a.n.stage = "final"
+    a.n.looked = true
+    a.n.short = false
+    a.n.used = 0
+    a.n.fixed = 0
+    a.n.pieces = 0
+    a.n.built = 0
+    a.n.i = 0
+    a.n.tasks = []
+    a.save()
+    a.work()
+}
+
+/// Nobody's free. When does the first of these come back? 0 is never. With full permission "not signed in" is tried
+/// again every ten minutes too.
+pub fn App.back_at(mut a: App, who: Vec<u64>) -> u64 needs { World } {
+    let soon: u64 = 0
+    for w in who {
+        if a.bench[w].why.is_empty() { continue }
+        if a.bench[w].until == 0 && a.auto_on() && a.cfg.agent(w).on && a.has[w] { a.bench[w].until = ms() + 600000 }
+        let u = a.bench[w].until
+        if u > 0 && (soon == 0 || u < soon) { soon = u }
+    }
+    if soon > 0 && a.auto_on() { std.num.min(soon, a.s.auto + 1) } else { soon }
+}
+/// May it wait once more?
+pub fn App.patient(a: App, waits: u64) -> bool needs { World } { if a.s.auto > 0 { a.auto_on() } else { waits < 60 } }
+
+/// The job is done and there's time left: two agents, one after the other, look for what's still worth doing. False when neither finds anything.
+fn App.more(mut a: App, green: bool) -> bool needs { World } fails { Halt, Trouble } {
+    if !a.auto_on() || a.s.auto - ms() < 300000 && a.env.fake.is_empty() { return false }
+    let speed = a.speed_note()
+    let body = p_more(a.n.idea, a.n.check, green, speed)
+    for chain in [[CLAUDE, CODEX, INTERN], [CODEX, INTERN, CLAUDE]] {
+        let r = a.ask(chain.to_vec(), Ask { title: "what's still missing", body: body.clone(), schema: S_DESIGN.clone(), look: true, big: true })?
+        let .Some((who, d)) = r else { continue }
+        if jlist(d, "tasks").is_empty() { a.say(who, "nothing left that's worth doing", HUB); continue }
+        a.n.built += a.n.i
+        a.take(d)?
+        a.n.turn += 1
+        a.n.i = 0
+        a.n.round = 0
+        a.n.clean = 0
+        a.n.looked = false
+        a.n.polished = false
+        a.n.lap = 0
+        a.n.pass = 0
+        a.n.files = []
+        a.n.sfiles = []
+        a.n.laps = 0
+        a.n.base = 0
+        a.n.first = 0
+        a.say(who, "round ${a.n.turn + 1}: ${a.n.tasks.len()} more task${s_of(a.n.tasks.len())}", ALL)
+        a.stage("build")
+        return true
+    }
+    false
+}
+
+fn on(t: str) -> bool { says_auto(t).is_some() }
+test "hears full permission in plain words" {
+    assert on("you have perrmission to do everything dont ask me anything keep working like i told you before")
+    assert on("DO NOT ASK ME anything you have full approval") && on("you have full permission")
+    assert on("Keep working until I wake up, don’t ask me anything")
+    assert !on("a login page, don't ask me for a password") && !on("an app with full permission control for admins") && !on("keep going after an error")
+    if says_auto("Keep working until I wake up at least for 10-11 hours. you have full approval") is .Some((h, job)) { assert h == 11.0 && !job } else { assert false }
+    if says_auto("you have full permission, work for 1.5 hours.") is .Some((h, job)) { assert h == 1.5 && !job } else { assert false }
+    if says_auto("make a notes app, you have full permission, don't ask me anything, work for eight hours") is .Some((h, job)) { assert h == 8.0 && job } else { assert false }
+}

@@ -102,6 +102,7 @@ pub fn App.open(mut a: App, root: str) needs { World } fails { Trouble } {
         a.s.note = "The last quick change was interrupted, so nothing has changed."
     } else if a.s.mode == "running" { a.s.mode = "paused"; a.s.note = "This job was interrupted." }
     if a.s.mode != "idle" && !a.busy() { a.s.mode = "idle"; a.s.note = "The job here is from an older hive and can't go on. Your files are as it left them." }
+    if a.s.mode == "paused" && a.auto_on() && !a.plain { a.say(HUB, "full permission: going on by itself"); a.ui.todo.push("") }
     remember(a.env, root)
     a.beat = 0
     a.tick(0)

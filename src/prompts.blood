@@ -12,6 +12,8 @@ You are one agent in an automatic pipeline. No person reads what you write.
 - Finish the whole job you're given. No placeholders, no "TODO", no pretending something works.
 - Never weaken, skip or delete a test to make it pass.
 "#
+/// With full permission.
+pub const DECIDE: str = "- The user isn't here and gave you full permission in this project folder. Never ask and never stop to wait for an answer: pick what fits best yourself and go on. Everything outside this folder is still off limits."
 pub const ONE_AT_A_TIME: str = "- One agent works at a time, and right now that's you. Don't start sub-agents or helpers."
 pub const MANY_AT_ONCE: str = "- Many agents are working at the same moment, each in their own copy of the project. Don't start sub-agents or helpers."
 
@@ -29,6 +31,15 @@ Files here now:
 $tree
 
 spec: the full design in Markdown, exact but compact (at most about 1,500 words). facts: short decisions everyone must follow. tasks: the build in order, each one finishable in one sitting (usually 6 to 20), the first one setting the project up so the check command works; \"do\" says exactly what to write, \"files\" which files, \"needs\" the numbers of the tasks that must be finished first. The build must include real automated tests. check: one command that builds and tests everything and then exits${if win { " (Windows cmd)" } else { "" }}, only common build tools joined with &&. bench: one command that runs the app's hot path on a fixed workload for about 1 to 5 seconds and exits, or \"\" if speed doesn't matter here; if it needs a script, make that one of the tasks. run: the command a person types in this folder to start the app.$speed"
+}
+pub fn p_more(idea: str, check: str, green: bool, speed: str) -> str {
+    "The app is built and reviewed, and there's time left. You're the lead developer: use the app and read its code, then decide what to do next. This is what the user asked for:
+
+$idea
+
+Look in this order: what they asked for that's missing or only half there${if green { "" } else { " (\"$check\" fails right now: that comes first)" }}; what breaks or confuses a real user; missing tests for important parts; then features that clearly fit what they asked for. Don't invent work: no rewrites of things that work, no new dependencies without a real reason, nothing they'd have to take out again. If nothing is worth doing, give an empty list of tasks.
+
+tasks: at most 12, the most valuable first; \"do\" says exactly what to write, \"files\" which files, \"needs\" the numbers of the tasks that must be finished first. A coder who can't make decisions writes the code, so leave nothing open. spec, check, bench and run: \"\" unless they change. facts: [] unless they change, then all of them.$speed"
 }
 pub fn p_speed(workers: u64, tiny: bool) -> str {
     let stubs = if tiny { ", and every other file with its complete list of functions as empty stubs" } else { "" }

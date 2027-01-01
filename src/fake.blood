@@ -32,6 +32,10 @@ pub fn fake_agent(name: str, args: Vec<str>, me: str) -> u8 needs { std.sys.Fs, 
     let look = job.starts_with("look") || job.starts_with("hunt")
     let d = if job.contains("quick change") {
         if input.contains("huge") { done("", "too_big") } else { put("src/blue.js", "blue\n"); done("the button is blue") }
+    } else if k == 9 && !look && !at_root && !input.contains("Somebody said") { done("wrote it") // it didn't
+    } else if job.contains("still missing") {
+        "{\"spec\":\"\",\"facts\":[],\"check\":\"\",\"bench\":\"\",\"run\":\"\",\"tasks\":[${if exists("src/extra.js") { "" } else { "{\"title\":\"one more thing\",\"files\":[\"src/extra.js\"],\"needs\":[],\"do\":\"add it\"}" }}]}"
+    } else if job.ends_with("one more thing") { put("src/extra.js", "// extra\n"); done("added it")
     } else if job.contains("design") {
         let t = "{\"title\":\"set up\",\"files\":[],\"needs\":[],\"do\":\"set it up\"}"
         for i in 1..=(if night { 2u64 } else { 12u64 }) { t.push(",{\"title\":\"piece $i\",\"files\":[\"src/${if i > 10 { "both" } else { "p$i" }}.js\"],\"needs\":[${if i == 6 { "3" } else { "" }}],\"do\":\"write it\"}") }

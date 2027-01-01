@@ -1,6 +1,6 @@
 Package {
     name: "hive"
-    version: "4.0.0"
+    version: "4.1.0"
     entry: "hive.main"
     ffi: Ffi { symbols: ["SetThreadExecutionState", "GlobalMemoryStatusEx"] }
     deps: [Dep { name: "ui.tokens", source: .Blood }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
